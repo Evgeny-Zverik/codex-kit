@@ -2,8 +2,9 @@
 
 Ты — Codex. Пользователь попросил установить и настроить дизайн-систему скиллов из репозитория `https://github.com/Evgeny-Zverik/codex-kit` на его компьютер (macOS / Linux):
 1. Главный скилл-координатор **`designer`** (`~/.codex/skills/designer/`) — арт-дирекция, 11 справочников (`composition`, `typography`, `color`, `ux-thinking`, `anti-ai-slop`, `design-review`, `profile`, `art-direction`, `visual-taste`, `icons`, `motion`) и скрипт локального автоаудита `scripts/audit.mjs`.
-2. **9 профильных специалистов** в `~/.codex/skills/`, которых `$designer` подключает точечно (по одному на задачу, не раздувая контекст):
+2. **10 профильных специалистов** в `~/.codex/skills/`, которых `$designer` подключает точечно (по одному на задачу, не раздувая контекст):
    - `frontend-design` — авторский дизайн интерфейсов;
+   - `design-taste-frontend` — продуктовые и корпоративные сайты без AI-шаблонности;
    - `build-awwwards-quality-sites` — постановочные лендинги;
    - `ui-ux-pro-max` — UX-паттерны, палитры, шрифтовые пары, доступность;
    - `ui-styling` — Tailwind CSS и shadcn/ui;
@@ -62,7 +63,7 @@ TMP_REPO="$(mktemp -d /tmp/codex-kit-XXXXXX)"
 git clone --depth 1 https://github.com/Evgeny-Zverik/codex-kit.git "$TMP_REPO"
 
 mkdir -p "$HOME/.codex/skills"
-for s in designer frontend-design build-awwwards-quality-sites web-design-guidelines extract-taste refine-taste icon-design ui-animation ui-ux-pro-max ui-styling; do
+for s in designer frontend-design design-taste-frontend build-awwwards-quality-sites web-design-guidelines extract-taste refine-taste icon-design ui-animation ui-ux-pro-max ui-styling; do
   rm -rf "$HOME/.codex/skills/$s"
   cp -R "$TMP_REPO/skills/$s" "$HOME/.codex/skills/$s"
 done
@@ -91,8 +92,8 @@ REF_COUNT="$(find "$DESIGNER/references" -maxdepth 1 -name '*.md' | wc -l | tr -
 [ "$REF_COUNT" -ge 11 ] || { echo "Expected 11 reference files, got $REF_COUNT"; exit 1; }
 test -f "$DESIGNER/scripts/audit.mjs" || { echo "Missing audit.mjs"; exit 1; }
 
-# 2. Проверка наличия всех 9 специалистов
-for s in frontend-design build-awwwards-quality-sites web-design-guidelines extract-taste refine-taste icon-design ui-animation ui-ux-pro-max ui-styling; do
+# 2. Проверка наличия всех 10 специалистов
+for s in frontend-design design-taste-frontend build-awwwards-quality-sites web-design-guidelines extract-taste refine-taste icon-design ui-animation ui-ux-pro-max ui-styling; do
   test -f "$HOME/.codex/skills/$s/SKILL.md" || { echo "Missing specialist: $s"; exit 1; }
 done
 
@@ -113,7 +114,7 @@ echo "ALL DESIGNER CHECKS PASSED"
 ## Шаг 6. Финальный отчёт пользователю
 
 Коротко сообщи:
-1. **Что установлено:** главный скилл `~/.codex/skills/designer/` (11 справочников + `audit.mjs`) и 9 специалистов.
+1. **Что установлено:** главный скилл `~/.codex/skills/designer/` (11 справочников + `audit.mjs`) и 10 специалистов.
 2. **Результаты проверок:** структура файлов, синтаксис `audit.mjs` (и наличие Node.js), валидация `config.toml` (если правился).
 3. **Что обновлено/убрано** в `~/.codex/AGENTS.md` и `config.toml`.
 4. **Путь к бэкапу** (`$BACKUP_DIR`).

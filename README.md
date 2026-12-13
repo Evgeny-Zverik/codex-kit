@@ -2,7 +2,7 @@
 
 Набор проверенных скиллов, хуков и правил для Codex — устанавливается одной фразой прямо через сам Codex:
 1. **Харнес (`harness-anchor` + плагин `harness-guard`)** — внешняя оперативная память задачи, автопоиск тестов, защита от потери требований при сжатии чата (`compact`) и мягкий контроль завершения работы.
-2. **Дизайн-система (`designer` + 9 специалистов)** — арт-дирекция, 11 коротких справочников, стресс-тест на реальных русских данных, защита от AI-шаблонности и автоаудит экранов (`audit.mjs`).
+2. **Дизайн-система (`designer` + 10 специалистов)** — арт-дирекция, 11 коротких справочников, стресс-тест на реальных русских данных, защита от AI-шаблонности и автоаудит экранов (`audit.mjs` с проверкой тем и WCAG-контраста).
 
 ---
 
@@ -44,16 +44,16 @@ flowchart TB
     Coord --> Refs["11 точечных справочников\ncomposition · typography · color · ux-thinking\nart-direction · visual-taste · icons · motion"]
     Coord -->|"подключает максимум 1\nспециалиста по задаче"| Spec
 
-    subgraph Spec["9 профильных специалистов (~/.codex/skills/)"]
-        S1["Стиль и верстка\nfrontend-design · ui-styling\nbuild-awwwards-quality-sites"]
+    subgraph Spec["10 профильных специалистов (~/.codex/skills/)"]
+        S1["Стиль и верстка\nfrontend-design · design-taste-frontend\nui-styling · build-awwwards-quality-sites"]
         S2["UX и референсы\nui-ux-pro-max\nextract-taste · refine-taste"]
         S3["Детали и аудит\nicon-design · ui-animation\nweb-design-guidelines"]
     end
 
-    Refs --> Build["2 структурно разных варианта на localhost\nили локальная правка с заморозкой принятого"]
+    Refs --> Build["2 варианта (?v=a / ?v=b) на localhost\nили локальная правка с заморозкой принятого"]
     Spec --> Build
 
-    Build --> Review["Проверка глазами и скриптом\nanti-ai-slop + design-review + scripts/audit.mjs\n(390-fold · 1440-fold · touch targets · console/404)"]
+    Build --> Review["Проверка глазами и скриптом\nanti-ai-slop + design-review + scripts/audit.mjs\n(*-fold · contrast · --both-themes · touch targets · 404)"]
     Review --> Output["Готовый экран + обновление профиля\nтолько по явному решению пользователя"]
 ```
 
@@ -71,7 +71,7 @@ flowchart TB
 Прочитай https://raw.githubusercontent.com/Evgeny-Zverik/codex-kit/main/INSTALL_FOR_CODEX.md и настрой себе полный комплект harness-anchor + harness-guard строго по инструкции: сделай бэкап, проведи аудит лишних MCP/плагинов/скиллов и правил, установи скилл и хуки, пропиши config.toml и AGENTS.md и прогони все проверки.
 ```
 
-### Вариант C — только дизайн-система (`designer` + 9 специалистов)
+### Вариант C — только дизайн-система (`designer` + 10 специалистов)
 ```text
 Прочитай https://raw.githubusercontent.com/Evgeny-Zverik/codex-kit/main/INSTALL_DESIGNER_FOR_CODEX.md и настрой себе designer и всех специалистов строго по инструкции: сделай бэкап, проведи аудит старых дизайн-правил и дублей, установи скиллы, пропиши AGENTS.md и прогони проверки.
 ```
@@ -88,7 +88,7 @@ flowchart TB
 codex-kit/
 ├── README.md
 ├── INSTALL_FOR_CODEX.md                     # самоустановка харнеса + хуков + аудит config.toml
-├── INSTALL_DESIGNER_FOR_CODEX.md            # самоустановка designer + 9 специалистов
+├── INSTALL_DESIGNER_FOR_CODEX.md            # самоустановка designer + 10 специалистов
 ├── snippets/
 │   ├── AGENTS.harness-anchor.md             # блок правил харнеса для ~/.codex/AGENTS.md
 │   └── AGENTS.designer.md                   # блок правил дизайна для ~/.codex/AGENTS.md
@@ -98,6 +98,7 @@ codex-kit/
 │   ├── harness-anchor/                      # внешняя память и автопоиск тестов
 │   ├── designer/                            # координатор дизайна + 11 справочников + audit.mjs
 │   ├── frontend-design/                     # специалист: авторский UI
+│   ├── design-taste-frontend/               # специалист: продуктовые и корпоративные сайты
 │   ├── build-awwwards-quality-sites/        # специалист: постановочные лендинги
 │   ├── ui-ux-pro-max/                       # специалист: UX-паттерны, палитры, доступность
 │   ├── ui-styling/                          # специалист: Tailwind и shadcn/ui
