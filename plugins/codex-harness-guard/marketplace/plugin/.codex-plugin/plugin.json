@@ -1,0 +1,23 @@
+{
+  "name": "harness-guard",
+  "version": "1.0.0",
+  "description": "Zero-bloat PreCompact & smart Stop hooks for harness-anchor working memory (0 MCP tools).",
+  "author": {
+    "name": "Local Harness"
+  },
+  "license": "MIT",
+  "hooks": "./hooks/hooks.codex.json",
+  "interface": {
+    "displayName": "Harness Guard",
+    "shortDescription": "Preserves task anchor across compaction & checks completion",
+    "longDescription": "Lightweight local hooks: injects active /tmp/harness-anchor-*.md before context compaction and reminds once on Stop if unchecked [ ] items remain (never blocks questions).",
+    "developerName": "Local Harness",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Compaction memory anchor",
+      "Pre-reply checklist guard"
+    ],
+    "logo": "./assets/icon.svg",
+    "composerIcon": "./assets/icon.svg"
+  }
+}

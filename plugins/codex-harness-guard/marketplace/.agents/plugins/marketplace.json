@@ -1,0 +1,20 @@
+{
+  "name": "local-harness-guard",
+  "interface": {
+    "displayName": "Harness Guard (local)"
+  },
+  "plugins": [
+    {
+      "name": "harness-guard",
+      "source": {
+        "source": "local",
+        "path": "./plugin"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

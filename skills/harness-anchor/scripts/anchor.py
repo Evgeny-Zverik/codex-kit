@@ -12,7 +12,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-TMP_DIR = Path(tempfile.gettempdir())
+TMP_DIR = Path("/tmp") if sys.platform != "win32" else Path(tempfile.gettempdir())
 CHECKBOX_RE = re.compile(r"^(\s*-\s*\[)([ xX])(\]\s+)([A-Za-z]+\d+)?(.*)$")
 MAX_LESSONS = 25
 
