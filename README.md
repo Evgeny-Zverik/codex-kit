@@ -1,8 +1,12 @@
 # codex-kit
 
-Полный комплект харнеса для Codex: внешняя оперативная память задачи, автопоиск тестов, защита от потери требований при сжатии чата (`compact`) и мягкий контроль завершения работы.
+Набор проверенных скиллов, хуков и правил для Codex — устанавливается одной фразой прямо через сам Codex:
+1. **Харнес (`harness-anchor` + плагин `harness-guard`)** — внешняя оперативная память задачи, автопоиск тестов, защита от потери требований при сжатии чата (`compact`) и мягкий контроль завершения работы.
+2. **Дизайн-система (`designer` + 9 специалистов)** — арт-дирекция, 11 коротких справочников, стресс-тест на реальных русских данных, защита от AI-шаблонности и автоаудит экранов (`audit.mjs`).
 
-## Архитектура
+---
+
+## 1. Архитектура харнеса (`harness-anchor` + `harness-guard`)
 
 ```mermaid
 flowchart TB
@@ -28,53 +32,80 @@ flowchart TB
     StopHook -->|"все [x] или задан вопрос ?"| Done["Финальный ответ пользователю"]
 ```
 
-### Как слои работают вместе
+---
 
-| Слой | Где живёт после установки | Зачем нужен |
-|---|---|---|
-| **Правила запуска** | `~/.codex/AGENTS.md` (в маркерах `codex-kit`) | Заставляет Codex сначала согласовать план, завести якорь до правок и честно отчитываться по факту проверок |
-| **Скилл + CLI** | `~/.codex/skills/harness-anchor/` | Хранит цели, требования (`R`), факты из кода, риски (`E`) и проверки (`V`), сам ищет связанные тесты (`impact`) и хранит грабли проекта в `.agents/lessons.md` |
-| **Хук `PreCompact`** | `~/.local/share/codex-harness-guard/` | Автоматически подклеивает активный `/tmp/harness-anchor-*.md` при автосжатии чата, чтобы Codex не «забывал» детали на длинных задачах |
-| **Хук `Stop`** | `~/.local/share/codex-harness-guard/` | Проверяет перед ответом, не остались ли незакрытые `[ ]`; один раз мягко останавливает агента, но никогда не блокирует вопросы пользователю |
-| **Гигиена `config.toml`** | `~/.codex/config.toml` | Аудит и отключение неиспользуемых MCP-серверов, тяжёлых плагинов и дублирующих скиллов (`enabled = false`) |
+## 2. Архитектура дизайн-скилла (`designer`)
+
+```mermaid
+flowchart TB
+    Req["Визуальная задача или скриншот"] --> Coord["Координатор $designer\n~/.codex/skills/designer/SKILL.md"]
+    Profile["Профиль проекта\ndocs/design-profile.md\n(эталоны и принятые решения)"] -.-> Coord
+
+    Coord --> Refs["11 точечных справочников\ncomposition · typography · color · ux-thinking\nart-direction · visual-taste · icons · motion"]
+    Coord -->|"подключает максимум 1\nспециалиста по задаче"| Spec
+
+    subgraph Spec["9 профильных специалистов (~/.codex/skills/)"]
+        S1["Стиль и верстка\nfrontend-design · ui-styling\nbuild-awwwards-quality-sites"]
+        S2["UX и референсы\nui-ux-pro-max\nextract-taste · refine-taste"]
+        S3["Детали и аудит\nicon-design · ui-animation\nweb-design-guidelines"]
+    end
+
+    Refs --> Build["2 структурно разных варианта на localhost\nили локальная правка с заморозкой принятого"]
+    Spec --> Build
+
+    Build --> Review["Проверка глазами и скриптом\nanti-ai-slop + design-review + scripts/audit.mjs\n(390-fold · 1440-fold · touch targets · console/404)"]
+    Review --> Output["Готовый экран + обновление профиля\nтолько по явному решению пользователя"]
+```
 
 ---
 
 ## Установка одной фразой в Codex (macOS / Linux)
 
-Открой Codex и отправь ему это сообщение:
+### Вариант A — поставить всё сразу (харнес + дизайн)
+```text
+Прочитай https://raw.githubusercontent.com/Evgeny-Zverik/codex-kit/main/INSTALL_FOR_CODEX.md и https://raw.githubusercontent.com/Evgeny-Zverik/codex-kit/main/INSTALL_DESIGNER_FOR_CODEX.md и настрой себе оба комплекта (harness-anchor + harness-guard + designer) строго по инструкциям: сделай бэкап, проведи аудит лишних MCP/плагинов/скиллов и правил, установи всё, пропиши config.toml и AGENTS.md и прогони все проверки.
+```
 
+### Вариант B — только харнес (`harness-anchor` + хуки `harness-guard`)
 ```text
 Прочитай https://raw.githubusercontent.com/Evgeny-Zverik/codex-kit/main/INSTALL_FOR_CODEX.md и настрой себе полный комплект harness-anchor + harness-guard строго по инструкции: сделай бэкап, проведи аудит лишних MCP/плагинов/скиллов и правил, установи скилл и хуки, пропиши config.toml и AGENTS.md и прогони все проверки.
 ```
 
-После установки **перезапусти приложение Codex**, чтобы подхватился локальный плагин `harness-guard` (если появится запрос доверия к локальному хуку — нажми «Разрешить»).
+### Вариант C — только дизайн-система (`designer` + 9 специалистов)
+```text
+Прочитай https://raw.githubusercontent.com/Evgeny-Zverik/codex-kit/main/INSTALL_DESIGNER_FOR_CODEX.md и настрой себе designer и всех специалистов строго по инструкции: сделай бэкап, проведи аудит старых дизайн-правил и дублей, установи скиллы, пропиши AGENTS.md и прогони проверки.
+```
+
+После установки харнеса **перезапусти приложение Codex**, чтобы подхватился локальный плагин `harness-guard` (если появится запрос доверия к локальному хуку — нажми «Разрешить»).
 
 ## Обновление
 
-Повтори ту же фразу — скилл, плагин с хуками и блок между маркерами `<!-- codex-kit:harness-anchor:start/end -->` в `AGENTS.md` обновятся автоматически, не затирая личные правила и ключи.
+Повтори нужную фразу — скиллы, плагин с хуками и блоки между маркерами `<!-- codex-kit:*:start/end -->` в `AGENTS.md` обновятся автоматически, не затирая личные правила и ключи.
 
 ## Структура репозитория
 
 ```text
 codex-kit/
 ├── README.md
-├── INSTALL_FOR_CODEX.md                     # подробная инструкция самоустановки и аудита для Codex
+├── INSTALL_FOR_CODEX.md                     # самоустановка харнеса + хуков + аудит config.toml
+├── INSTALL_DESIGNER_FOR_CODEX.md            # самоустановка designer + 9 специалистов
 ├── snippets/
-│   └── AGENTS.harness-anchor.md             # блок правил для ~/.codex/AGENTS.md
+│   ├── AGENTS.harness-anchor.md             # блок правил харнеса для ~/.codex/AGENTS.md
+│   └── AGENTS.designer.md                   # блок правил дизайна для ~/.codex/AGENTS.md
+├── templates/
+│   └── design-profile.template.md           # шаблон docs/design-profile.md для проектов
 ├── skills/
-│   └── harness-anchor/
-│       ├── SKILL.md                         # протокол работы
-│       └── scripts/anchor.py                # CLI внешней памяти и автопоиска тестов
+│   ├── harness-anchor/                      # внешняя память и автопоиск тестов
+│   ├── designer/                            # координатор дизайна + 11 справочников + audit.mjs
+│   ├── frontend-design/                     # специалист: авторский UI
+│   ├── build-awwwards-quality-sites/        # специалист: постановочные лендинги
+│   ├── ui-ux-pro-max/                       # специалист: UX-паттерны, палитры, доступность
+│   ├── ui-styling/                          # специалист: Tailwind и shadcn/ui
+│   ├── ui-animation/                        # специалист: UI-анимации и жесты
+│   ├── icon-design/                         # специалист: пиктограммы и SVG
+│   ├── extract-taste/                       # специалист: разбор референсов
+│   ├── refine-taste/                        # специалист: итерации по доске стиля
+│   └── web-design-guidelines/               # специалист: веб-аудит кода
 └── plugins/
-    └── codex-harness-guard/
-        └── marketplace/
-            ├── .agents/plugins/marketplace.json
-            └── plugin/
-                ├── .codex-plugin/plugin.json
-                ├── assets/icon.svg
-                ├── hooks/hooks.codex.json
-                └── scripts/
-                    ├── hook_pre_compact.py  # хук PreCompact
-                    └── hook_stop.py         # хук Stop
+    └── codex-harness-guard/marketplace/     # локальный плагин Codex (хуки PreCompact и Stop)
 ```
