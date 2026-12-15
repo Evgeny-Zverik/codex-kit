@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Codex Stop hook: reminds the agent once if an active task anchor still has unchecked [ ] items,
-while never blocking questions/proposals ('Делаем так?', '?') or causing repeat loops."""
+"""Codex Stop hook: reminds the agent once if THIS session's active task anchor still has unchecked [ ] items,
+while never blocking questions/proposals ('Делаем так?', '?') and never leaking anchors across parallel chats."""
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -57,16 +58,39 @@ def _worktree_root(cwd: Path) -> Path:
     return cwd
 
 
-def _find_anchor_pair(cwd: Path) -> tuple[Path, Path] | None:
+def _anchor_key(wt: Path, session_id: str) -> str:
+    seed = f"{wt}::session::{session_id}" if session_id else str(wt)
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:8]
+    name = re.sub(r"[^a-zA-Z0-9]+", "-", wt.name).strip("-").lower() or "worktree"
+    return f"{name[:28]}-s-{digest}" if session_id else f"{name[:32]}-{digest}"
+
+
+def _find_anchor_pair(cwd: Path, session_id: str) -> tuple[Path, Path] | None:
     root = _worktree_root(cwd)
-    digest = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:8]
-    name = re.sub(r"[^a-zA-Z0-9]+", "-", root.name).strip("-").lower() or "worktree"
-    key = f"{name[:32]}-{digest}"
+    key = _anchor_key(root, session_id)
     ptr = TMP_DIR / f"harness-anchor-ptr-{key}"
     slug = ptr.read_text(encoding="utf-8").strip() if ptr.exists() else key
     md = TMP_DIR / f"harness-anchor-{slug}.md"
     meta = TMP_DIR / f"harness-anchor-{slug}.json"
-    return (md, meta) if md.exists() else None
+    if md.exists():
+        return md, meta
+
+    # Strict session isolation: when session_id is known, never match another chat's anchor in the same folder
+    if session_id:
+        legacy_key = _anchor_key(root, "")
+        legacy_ptr = TMP_DIR / f"harness-anchor-ptr-{legacy_key}"
+        legacy_slug = legacy_ptr.read_text(encoding="utf-8").strip() if legacy_ptr.exists() else legacy_key
+        legacy_md = TMP_DIR / f"harness-anchor-{legacy_slug}.md"
+        legacy_meta = TMP_DIR / f"harness-anchor-{legacy_slug}.json"
+        if legacy_md.exists() and legacy_meta.exists():
+            try:
+                m = json.loads(legacy_meta.read_text(encoding="utf-8"))
+                if m.get("session_id") == session_id:
+                    return legacy_md, legacy_meta
+            except Exception:
+                pass
+        return None
+    return None
 
 
 def _is_waiting_for_user(reply: str) -> bool:
@@ -90,8 +114,9 @@ def main() -> int:
         if isinstance(reply, str) and reply.strip() and _is_waiting_for_user(reply):
             return 0
 
+        session_id = str(payload.get("session_id") or os.environ.get("CODEX_THREAD_ID") or "").strip()
         cwd = _hook_cwd(payload)
-        pair = _find_anchor_pair(cwd)
+        pair = _find_anchor_pair(cwd, session_id)
         if not pair:
             return 0
         md_path, meta_path = pair

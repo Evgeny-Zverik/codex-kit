@@ -79,11 +79,22 @@ def _common_repo_root(cwd: Path) -> Path:
     return wt
 
 
-def _cwd_key(cwd: Path) -> str:
+def _session_id() -> str:
+    return (
+        os.environ.get("CODEX_THREAD_ID")
+        or os.environ.get("CLAUDE_SESSION_ID")
+        or os.environ.get("HARNESS_SESSION_ID")
+        or ""
+    ).strip()
+
+
+def _cwd_key(cwd: Path, session_id: str | None = None) -> str:
     root = _worktree_root(cwd)
-    digest = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:8]
+    sid = _session_id() if session_id is None else session_id.strip()
+    seed = f"{root}::session::{sid}" if sid else str(root)
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:8]
     name = re.sub(r"[^a-zA-Z0-9]+", "-", root.name).strip("-").lower() or "worktree"
-    return f"{name[:32]}-{digest}"
+    return f"{name[:28]}-s-{digest}" if sid else f"{name[:32]}-{digest}"
 
 
 def _ptr_path(cwd: Path) -> Path:
@@ -175,6 +186,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     meta = {
         "slug": slug,
+        "session_id": _session_id(),
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "cwd": str(root),
         "common_root": str(_common_repo_root(cwd)),
@@ -1041,6 +1053,15 @@ def _run_installed_smoke(anchor_bin: Path, plugin_scripts_dir: Path) -> None:
             )
             if '"decision": "block"' not in res_block.stdout:
                 raise RuntimeError("Stop hook smoke test failed to block unchecked R1")
+            res_other_sess = subprocess.run(
+                [sys.executable, str(stop_hook)],
+                input=json.dumps({"cwd": str(smoke_dir), "session_id": "other-chat-session", "last_assistant_message": "Готово."}),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if res_other_sess.stdout.strip():
+                raise RuntimeError(f"Stop hook leaked anchor into another session: {res_other_sess.stdout}")
 
         pre_tool = plugin_scripts_dir / "hook_pre_tool_use.py"
         if pre_tool.is_file():
@@ -1164,13 +1185,52 @@ def cmd_update(args: argparse.Namespace) -> int:
         for py_hook in scripts_dir.glob("*.py"):
             py_hook.chmod(0o755)
 
-        # 3) Update marker block in ~/.codex/AGENTS.md without disturbing designer or personal rules
+        # 3) Remove legacy duplicate ~/.codex/hooks.json entries for codex-harness-guard (prevents double-firing with plugin)
+        cleaned_dup_hooks = ""
+        legacy_hooks_file = codex_dir / "hooks.json"
+        if legacy_hooks_file.is_file():
+            try:
+                raw_hooks = legacy_hooks_file.read_text(encoding="utf-8")
+                if "codex-harness-guard" in raw_hooks:
+                    shutil.copy2(legacy_hooks_file, backup_dir / "hooks.json.dup")
+                    hdata = json.loads(raw_hooks)
+                    hooks_map = hdata.get("hooks") if isinstance(hdata, dict) else None
+                    if isinstance(hooks_map, dict):
+                        new_map: dict[str, list] = {}
+                        for ev, groups in hooks_map.items():
+                            if not isinstance(groups, list):
+                                new_map[ev] = groups
+                                continue
+                            kept_groups = []
+                            for grp in groups:
+                                if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list):
+                                    kept_groups.append(grp)
+                                    continue
+                                kept_h = [
+                                    h for h in grp["hooks"]
+                                    if not (isinstance(h, dict) and "codex-harness-guard" in str(h.get("command", "")))
+                                ]
+                                if kept_h:
+                                    kept_groups.append({**grp, "hooks": kept_h})
+                            if kept_groups:
+                                new_map[ev] = kept_groups
+                        if new_map:
+                            hdata["hooks"] = new_map
+                            legacy_hooks_file.write_text(json.dumps(hdata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                            cleaned_dup_hooks = f"stripped duplicate entries from {legacy_hooks_file}"
+                        else:
+                            legacy_hooks_file.unlink()
+                            cleaned_dup_hooks = f"removed duplicate {legacy_hooks_file}"
+            except Exception:
+                pass
+
+        # 4) Update marker block in ~/.codex/AGENTS.md without disturbing designer or personal rules
         snippet_txt = snippet_src.read_text(encoding="utf-8")
         existing_agents = agents_md.read_text(encoding="utf-8") if agents_md.is_file() else ""
         agents_md.parent.mkdir(parents=True, exist_ok=True)
         agents_md.write_text(_replace_marker_block(existing_agents, snippet_txt), encoding="utf-8")
 
-        # 4) Smoke test installed artifacts
+        # 5) Smoke test installed artifacts
         _run_installed_smoke(skill_dst / "scripts" / "anchor.py", scripts_dir)
 
         print(f"Updated harness-anchor + harness-guard to {rev}!")
@@ -1179,6 +1239,8 @@ def cmd_update(args: argparse.Namespace) -> int:
         if updated_local_mirror:
             print(f"  Mirror : {updated_local_mirror}")
         print(f"  Hooks  : {guard_dst}")
+        if cleaned_dup_hooks:
+            print(f"  Dedup  : {cleaned_dup_hooks}")
         print(f"  AGENTS : {agents_md}")
         print("Перезапустите приложение Codex (и при запросе доверия к обновлённым хукам нажмите «Разрешить / Trust»).")
         return 0

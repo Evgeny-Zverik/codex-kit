@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Codex PreCompact hook: injects active worktree harness-anchor ledger + shared repo lessons."""
+"""Codex PreCompact hook: injects active session-scoped harness-anchor ledger + shared repo lessons."""
 from __future__ import annotations
 
-import hashlib, json, re, subprocess, sys, time
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 TMP_DIR = Path("/tmp")
 MAX_AGE_SEC = 12 * 3600
 MAX_CHARS = 3600
+
 
 def _git(args: list[str], cwd: Path) -> str:
     try:
@@ -15,6 +22,7 @@ def _git(args: list[str], cwd: Path) -> str:
         return r.stdout.strip() if r.returncode == 0 else ""
     except Exception:
         return ""
+
 
 def _hook_cwd(payload: dict) -> Path:
     raw = payload.get("cwd")
@@ -24,6 +32,7 @@ def _hook_cwd(payload: dict) -> Path:
         if isinstance(r, str) and r.strip():
             return Path(r).resolve()
     return Path.cwd().resolve()
+
 
 def _roots(cwd: Path) -> tuple[Path, Path]:
     top = _git(["rev-parse", "--show-toplevel"], cwd)
@@ -35,14 +44,39 @@ def _roots(cwd: Path) -> tuple[Path, Path]:
             return wt, cp.parent
     return wt, wt
 
-def _find_anchor(wt: Path) -> Path | None:
-    digest = hashlib.sha1(str(wt).encode("utf-8")).hexdigest()[:8]
+
+def _anchor_key(wt: Path, session_id: str) -> str:
+    seed = f"{wt}::session::{session_id}" if session_id else str(wt)
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:8]
     name = re.sub(r"[^a-zA-Z0-9]+", "-", wt.name).strip("-").lower() or "worktree"
-    key = f"{name[:32]}-{digest}"
+    return f"{name[:28]}-s-{digest}" if session_id else f"{name[:32]}-{digest}"
+
+
+def _find_anchor(wt: Path, session_id: str) -> Path | None:
+    key = _anchor_key(wt, session_id)
     ptr = TMP_DIR / f"harness-anchor-ptr-{key}"
     slug = ptr.read_text(encoding="utf-8").strip() if ptr.exists() else key
     cand = TMP_DIR / f"harness-anchor-{slug}.md"
-    return cand if cand.exists() else None
+    if cand.exists():
+        return cand
+
+    # If session_id is present, never bleed a different chat's anchor from the same cwd
+    if session_id:
+        legacy_key = _anchor_key(wt, "")
+        legacy_ptr = TMP_DIR / f"harness-anchor-ptr-{legacy_key}"
+        legacy_slug = legacy_ptr.read_text(encoding="utf-8").strip() if legacy_ptr.exists() else legacy_key
+        legacy_meta = TMP_DIR / f"harness-anchor-{legacy_slug}.json"
+        legacy_md = TMP_DIR / f"harness-anchor-{legacy_slug}.md"
+        if legacy_md.exists() and legacy_meta.exists():
+            try:
+                m = json.loads(legacy_meta.read_text(encoding="utf-8"))
+                if m.get("session_id") == session_id:
+                    return legacy_md
+            except Exception:
+                pass
+        return None
+    return None
+
 
 def main() -> int:
     try:
@@ -50,8 +84,9 @@ def main() -> int:
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict) or payload.get("entrypoint") == "sdk-ts":
             return 0
+        session_id = str(payload.get("session_id") or os.environ.get("CODEX_THREAD_ID") or "").strip()
         wt, common_root = _roots(_hook_cwd(payload))
-        md_path = _find_anchor(wt)
+        md_path = _find_anchor(wt, session_id)
         parts: list[str] = []
         if md_path and (time.time() - md_path.stat().st_mtime) <= MAX_AGE_SEC:
             txt = md_path.read_text(encoding="utf-8").strip()
@@ -68,6 +103,7 @@ def main() -> int:
     except Exception:
         pass
     return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
