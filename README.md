@@ -1,29 +1,31 @@
 # codex-kit
 
-Набор проверенных скиллов, хуков и правил для Codex — устанавливается одной фразой прямо через сам Codex:
-1. **Харнес (`harness-anchor` + плагин `harness-guard`)** — внешняя оперативная память задачи, автопоиск тестов, защита от потери требований при сжатии чата (`compact`) и мягкий контроль завершения работы.
+Набор проверенных скиллов, хуков и правил для Codex — устанавливается одной фразой прямо через сам Codex и обновляется одной консольной командой:
+1. **Харнес (`harness-anchor` v4 + плагин `harness-guard`)** — внешняя оперативная память задачи, AST-скелет крупных файлов (`outline`), точный автопоиск тестов (`impact`), холодное ревью чистым субагентом (`review-brief`), статический гейт диффа (`check-diff` внутри `verify`), защита границ параллельных `git worktree` (`PreToolUse`), сохранение требований при сжатии чата (`PreCompact`) и контроль завершения работы (`Stop`).
 2. **Дизайн-система (`designer` + 10 специалистов)** — арт-дирекция, 11 коротких справочников, стресс-тест на реальных русских данных, защита от AI-шаблонности и автоаудит экранов (`audit.mjs` с проверкой тем и WCAG-контраста).
 
 ---
 
-## 1. Архитектура харнеса (`harness-anchor` + `harness-guard`)
+## 1. Архитектура харнеса (`harness-anchor` v4 + `harness-guard`)
 
 ```mermaid
 flowchart TB
     User["Пользователь / задача в Codex"] --> Rules["~/.codex/AGENTS.md\nСогласование до кода + запуск $harness-anchor"]
-    Rules --> Skill["Скилл harness-anchor\n~/.codex/skills/harness-anchor/SKILL.md"]
+    Rules --> Skill["Скилл harness-anchor v4\n~/.codex/skills/harness-anchor/SKILL.md"]
 
-    Skill --> CLI["scripts/anchor.py\ninit · outline · impact · add-req · add-fact · dead-end · learn · done · handoff · verify · clean"]
+    Skill --> CLI["scripts/anchor.py\ninit · outline · impact · add-req · add-fact · dead-end · learn\nreview-brief · check-diff · done · handoff · verify · clean · update"]
 
     CLI --> Anchor["Активный якорь worktree\n/tmp/harness-anchor-<slug>.md + .json"]
     CLI --> Lessons["Память граблей проекта\n.agents/lessons.md (общий для всех git-worktree, до 25 строк)"]
-    CLI --> Tests["Автопоиск тестов\nумное ранжирование по модулям и импортам (без шума)"]
+    CLI --> Gate["Статический гейт диффа + Холодное ревью\nPython AST · конфликты · breakpoint/debugger · секреты · review-brief"]
 
     subgraph Guard["Плагин harness-guard (~/.local/share/codex-harness-guard)"]
+        PreTool["Хук PreToolUse\nhook_pre_tool_use.py (Worktree Boundary Guard)"]
         PreCompact["Хук PreCompact\nhook_pre_compact.py"]
         StopHook["Хук Stop\nhook_stop.py"]
     end
 
+    PreTool -->|"блокирует случайную запись\nв соседний/главный git worktree"| SafeWT["Изоляция параллельных веток"]
     Anchor -->|"вшивает требования\nперед сжатием (compact)"| PreCompact
     PreCompact --> CodexCtx["Контекст Codex\n100% требований сохранено"]
 
@@ -76,11 +78,26 @@ flowchart TB
 Прочитай https://raw.githubusercontent.com/Evgeny-Zverik/codex-kit/main/INSTALL_DESIGNER_FOR_CODEX.md и настрой себе designer и всех специалистов строго по инструкции: сделай бэкап, проведи аудит старых дизайн-правил и дублей, установи скиллы, пропиши AGENTS.md и прогони проверки.
 ```
 
-После установки харнеса **перезапусти приложение Codex**, чтобы подхватился локальный плагин `harness-guard` (если появится запрос доверия к локальному хуку — нажми «Разрешить»).
+После установки харнеса **перезапусти приложение Codex**, чтобы подхватился локальный плагин `harness-guard` (если появится запрос доверия к локальным хукам — нажми «Разрешить / Trust»).
 
-## Обновление
+---
 
-Повтори нужную фразу — скиллы, плагин с хуками и блоки между маркерами `<!-- codex-kit:*:start/end -->` в `AGENTS.md` обновятся автоматически, не затирая личные правила и ключи.
+## Обновление (для тех, у кого уже установлен `codex-kit`)
+
+### Способ 1 — за 2 секунды одной командой в терминале (начиная с v4)
+```sh
+python3 ~/.codex/skills/harness-anchor/scripts/anchor.py update
+```
+Скрипт сам скачает свежий `main` с GitHub, сохранит бэкап в `~/.codex/backups/`, обновит `harness-anchor`, все хуки `harness-guard` и блок между маркерами `<!-- codex-kit:harness-anchor:start/end -->` в `~/.codex/AGENTS.md` (не трогая `config.toml`, `designer` и личные правила) и прогонит smoke-тест.
+
+### Способ 2 — короткой фразой прямо в чате Codex (если стоит v1–v3 без `anchor.py update`)
+```text
+Обнови мой установленный комплект harness-anchor и harness-guard до свежей версии из https://github.com/Evgeny-Zverik/codex-kit (ветка main) без повторного аудита MCP: сделай бэкап, замени ~/.codex/skills/harness-anchor и ~/.local/share/codex-harness-guard/marketplace, обнови только блок между маркерами <!-- codex-kit:harness-anchor:start --> и <!-- codex-kit:harness-anchor:end --> в ~/.codex/AGENTS.md и прогони smoke-тест из Шага 7 INSTALL_FOR_CODEX.md.
+```
+
+После обновления перезапусти приложение Codex (и при запросе доверия к обновлённым хукам нажми «Разрешить / Trust»).
+
+---
 
 ## Структура репозитория
 
@@ -95,7 +112,7 @@ codex-kit/
 ├── templates/
 │   └── design-profile.template.md           # шаблон docs/design-profile.md для проектов
 ├── skills/
-│   ├── harness-anchor/                      # внешняя память и автопоиск тестов
+│   ├── harness-anchor/                      # внешняя память, AST-скелет, impact, review-brief, diff-gate и update
 │   ├── designer/                            # координатор дизайна + 11 справочников + audit.mjs
 │   ├── frontend-design/                     # специалист: авторский UI
 │   ├── design-taste-frontend/               # специалист: продуктовые и корпоративные сайты
@@ -108,5 +125,5 @@ codex-kit/
 │   ├── refine-taste/                        # специалист: итерации по доске стиля
 │   └── web-design-guidelines/               # специалист: веб-аудит кода
 └── plugins/
-    └── codex-harness-guard/marketplace/     # локальный плагин Codex (хуки PreCompact и Stop)
+    └── codex-harness-guard/marketplace/     # локальный плагин Codex (хуки PreToolUse, PreCompact и Stop)
 ```

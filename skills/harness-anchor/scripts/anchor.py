@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""External working-memory, AST outline, test-impact, dead-end & handoff manager for coding agents."""
+"""Harness Anchor v4: external working memory, AST outline, test-impact, cold review brief, diff gate, dead-end log, handoff & 1-command updater."""
 from __future__ import annotations
 
 import argparse
 import ast
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 TMP_DIR = Path("/tmp")
+DEFAULT_KIT_REPO = "https://github.com/Evgeny-Zverik/codex-kit.git"
+HARNESS_MARKER_START = "<!-- codex-kit:harness-anchor:start -->"
+HARNESS_MARKER_END = "<!-- codex-kit:harness-anchor:end -->"
+
 CHECKBOX_RE = re.compile(r"^(\s*-\s*\[)([ xX])(\]\s+)([A-Za-z]+\d+)?(.*)$")
 RANGE_ID_RE = re.compile(r"^([A-Za-z]+)(\d+)(?:\.\.|-)\1?(\d+)$")
 SINGLE_ID_RE = re.compile(r"^[A-Za-z]+\d+$")
@@ -26,16 +33,28 @@ GENERIC_STEMS = {
     "modal", "card", "form", "list", "item", "view", "panel", "data", "api", "app",
 }
 IGNORED_TEST_NAMES = {"conftest.py", "__init__.py", "setup.ts", "setup.js", "vitest.setup.ts"}
+CODE_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+
+PY_DEBUG_RE = re.compile(r"^\s*(?:breakpoint\s*\(\s*\)|(?:import\s+i?pdb\s*;\s*)?i?pdb\.set_trace\s*\(\s*\))(?:\s*#.*)?$")
+JS_DEBUG_RE = re.compile(r"^\s*debugger\s*;?(?:\s*//.*)?$")
+SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("OpenAI/Anthropic key", re.compile(r"\bsk-(?:proj-|ant-|live-)[A-Za-z0-9_-]{20,}")),
+    ("GitHub PAT", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}")),
+    ("GitLab token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}")),
+    ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Private PEM key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+]
 
 
-def _git(args: list[str], cwd: Path) -> str:
+def _git(args: list[str], cwd: Path, timeout: int = 5) -> str:
     try:
         res = subprocess.run(
             ["git", *args],
             cwd=str(cwd),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=timeout,
             check=False,
         )
         return res.stdout.rstrip("\n") if res.returncode == 0 else ""
@@ -99,7 +118,10 @@ def _parse_porcelain(raw: str) -> dict[str, str]:
     entries: dict[str, str] = {}
     for line in raw.splitlines():
         if len(line) >= 4:
-            entries[line[3:].strip()] = line[:2]
+            path_part = line[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip()
+            entries[path_part.strip('"')] = line[:2]
     return entries
 
 
@@ -126,12 +148,26 @@ def _read_lessons(cwd: Path) -> list[str]:
     return items[-MAX_LESSONS:]
 
 
+def _is_test_file(rel: str) -> bool:
+    name = Path(rel).name
+    return (
+        "__tests__/" in rel
+        or "/tests/" in rel
+        or rel.startswith("tests/")
+        or ".test." in name
+        or ".spec." in name
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     cwd = Path.cwd().resolve()
     root = _worktree_root(cwd)
     slug = _slugify(args.slug) if args.slug and args.slug != "auto" else _cwd_key(cwd)
     md_path, meta_path = _paths(slug)
-    _ptr_path(cwd).write_text(slug, encoding="utf-8")
+    if not args.no_ptr:
+        _ptr_path(cwd).write_text(slug, encoding="utf-8")
 
     branch = _git(["branch", "--show-current"], root) or "detached"
     head = _git(["rev-parse", "--short", "HEAD"], root) or "none"
@@ -370,30 +406,19 @@ def _norm_tokens(name: str) -> list[str]:
     return [t for t in re.split(r"[^a-z0-9]+", clean) if t]
 
 
-def cmd_impact(args: argparse.Namespace) -> int:
-    cwd = Path.cwd().resolve()
-    root = _worktree_root(cwd)
-    slug = _resolve_slug(args.slug, cwd)
-    md_path, _ = _paths(slug)
-
+def _rank_tests_for_files(root: Path, rel_files: list[str], min_score: int = 55) -> dict[str, int]:
     tracked = _git(["ls-files"], root).splitlines()
     test_candidates = [
         f
         for f in tracked
         if Path(f).name not in IGNORED_TEST_NAMES
-        and ("__tests__/" in f or "/tests/" in f or f.startswith("tests/") or ".test." in f or ".spec." in f or Path(f).name.startswith("test_"))
+        and _is_test_file(f)
         and f.endswith((".py", ".ts", ".tsx", ".js", ".jsx"))
     ]
-
-    overall_ranked: dict[str, int] = {}
-    for raw_target in args.files:
-        p = Path(raw_target)
-        full = (cwd / p).resolve() if not p.is_absolute() else p.resolve()
-        try:
-            rel = str(full.relative_to(root))
-        except ValueError:
-            rel = str(p)
-
+    overall: dict[str, int] = {}
+    for rel in rel_files:
+        if _is_test_file(rel) or not rel.endswith(CODE_SUFFIXES):
+            continue
         is_py = rel.endswith(".py")
         stem = Path(rel).stem
         if stem in {"index", "page", "route", "layout"} and Path(rel).parent.name:
@@ -402,17 +427,8 @@ def cmd_impact(args: argparse.Namespace) -> int:
         stem_norm = re.sub(r"[^a-z0-9]+", "_", stem_low).strip("_")
         target_tokens = [t for t in _norm_tokens(stem_low) if t not in GENERIC_STEMS]
 
-        line_info = ""
-        if full.is_file():
-            lc = sum(1 for _ in full.open("rb"))
-            warn = " [LARGE >250 lines: run `anchor.py outline` first!]" if lc > 250 else ""
-            line_info = f" ({lc} lines{warn})"
-        print(f"Target: {rel}{line_info}")
-
         scores: dict[str, int] = {}
         compatible = [t for t in test_candidates if t.endswith(".py") == is_py]
-
-        # 1) Exact & token filename scoring
         for cand in compatible:
             cname = Path(cand).stem.lower()
             cnorm = re.sub(r"\.(test|spec)$", "", cname)
@@ -430,7 +446,6 @@ def cmd_impact(args: argparse.Namespace) -> int:
                 elif len(overlap) >= 1 and any(len(t) >= 5 or t in {"hh", "avito", "crm", "pwa"} for t in overlap):
                     scores[cand] = max(scores.get(cand, 0), 45)
 
-        # 2) Precise import / module reference match (no loose short substrings!)
         import_patterns: list[str] = []
         if is_py and "app/" in rel:
             mod_part = rel.split("app/", 1)[1].removesuffix(".py").replace("/", ".")
@@ -443,13 +458,46 @@ def cmd_impact(args: argparse.Namespace) -> int:
             import_patterns.append(f"{parent_dir}/{stem}" if parent_dir else stem)
 
         for pat in import_patterns:
-            search_dirs = ["backend/tests"] if is_py and (root / "backend/tests").exists() else (["frontend"] if not is_py and (root / "frontend").exists() else ["."])
+            search_dirs = (
+                ["backend/tests"]
+                if is_py and (root / "backend/tests").exists()
+                else (["frontend"] if not is_py and (root / "frontend").exists() else ["."])
+            )
             hits = _git(["grep", "-l", "-E", pat, "--", *search_dirs], root).splitlines()
             for h in hits:
                 if h in compatible:
                     scores[h] = scores.get(h, 0) + 55
 
-        ranked = sorted(scores.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))
+        for cand, sc in scores.items():
+            if sc >= min_score:
+                overall[cand] = max(overall.get(cand, 0), sc)
+    return overall
+
+
+def cmd_impact(args: argparse.Namespace) -> int:
+    cwd = Path.cwd().resolve()
+    root = _worktree_root(cwd)
+    slug = _resolve_slug(args.slug, cwd)
+    md_path, _ = _paths(slug)
+
+    overall_ranked: dict[str, int] = {}
+    for raw_target in args.files:
+        p = Path(raw_target)
+        full = (cwd / p).resolve() if not p.is_absolute() else p.resolve()
+        try:
+            rel = str(full.relative_to(root))
+        except ValueError:
+            rel = str(p)
+
+        line_info = ""
+        if full.is_file():
+            lc = sum(1 for _ in full.open("rb"))
+            warn = " [LARGE >250 lines: run `anchor.py outline` first!]" if lc > 250 else ""
+            line_info = f" ({lc} lines{warn})"
+        print(f"Target: {rel}{line_info}")
+
+        per_file = _rank_tests_for_files(root, [rel], min_score=40)
+        ranked = sorted(per_file.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))
         strong = [(f, sc) for f, sc in ranked if sc >= 55][:5] or ranked[:3]
         if strong:
             for m, sc in strong:
@@ -531,7 +579,6 @@ def _outline_ts(path: Path, limit: int) -> list[str]:
     out = [f"=== {path} ({total} lines) ==="]
     hits: list[tuple[int, str, str]] = []
     for idx, line in enumerate(raw_lines, 1):
-        # Only top-level or single-indent declarations
         if len(line) - len(line.lstrip(" ")) > 2:
             continue
         m = TS_DECL_RE.match(line)
@@ -569,6 +616,20 @@ def cmd_outline(args: argparse.Namespace) -> int:
     return 0
 
 
+def _strip_lessons_section(anchor_text: str) -> list[str]:
+    cleaned: list[str] = []
+    skip_lessons = False
+    for line in anchor_text.splitlines():
+        if line.startswith("## Известные грабли"):
+            skip_lessons = True
+            continue
+        if skip_lessons and line.startswith("## "):
+            skip_lessons = False
+        if not skip_lessons:
+            cleaned.append(line)
+    return cleaned
+
+
 def cmd_handoff(args: argparse.Namespace) -> int:
     cwd = Path.cwd().resolve()
     slug = _resolve_slug(args.slug, cwd)
@@ -582,19 +643,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     branch = _git(["branch", "--show-current"], _worktree_root(cwd)) or "detached"
     head = _git(["rev-parse", "--short", "HEAD"], _worktree_root(cwd)) or "none"
 
-    anchor_text = md_path.read_text(encoding="utf-8")
-    # Strip the embedded lessons block so handoff stays ultra-compact
-    cleaned_lines: list[str] = []
-    skip_lessons = False
-    for line in anchor_text.splitlines():
-        if line.startswith("## Известные грабли"):
-            skip_lessons = True
-            continue
-        if skip_lessons and line.startswith("## "):
-            skip_lessons = False
-        if not skip_lessons:
-            cleaned_lines.append(line)
-
+    cleaned_lines = _strip_lessons_section(md_path.read_text(encoding="utf-8"))
     next_step = f"\n## Следующий шаг для нового чата\n- {args.next.strip()}\n" if args.next else ""
     payload = (
         f"# Handoff ({datetime.now().strftime('%Y-%m-%d %H:%M')}) · ветка `{branch}` (`{head}`)\n"
@@ -632,7 +681,9 @@ def cmd_learn(args: argparse.Namespace) -> int:
 
 def _git_delta(meta_path: Path) -> tuple[list[str], list[str], list[str]]:
     if not meta_path.exists():
-        return [], [], []
+        cwd = _worktree_root(Path.cwd())
+        current = _parse_porcelain(_git(["status", "--porcelain"], cwd))
+        return sorted(current.keys()), [], []
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     cwd = Path(meta.get("cwd", "."))
     baseline: dict[str, str] = meta.get("baseline_dirty", {})
@@ -642,6 +693,241 @@ def _git_delta(meta_path: Path) -> tuple[list[str], list[str], list[str]]:
     preserved = sorted(p for p in current if p in baseline and baseline[p] == current[p])
     reverted = sorted(p for p in baseline if p not in current)
     return touched, preserved, reverted
+
+
+def _anchor_repo_root(meta_path: Path) -> Path:
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            raw = meta.get("cwd")
+            if isinstance(raw, str) and raw and Path(raw).exists():
+                return Path(raw).resolve()
+        except Exception:
+            pass
+    return _worktree_root(Path.cwd().resolve())
+
+
+def _has_real_conflict_markers(lines: list[str]) -> int | None:
+    """Returns 1-based line number of conflict start only when a true <<<<<<< / ======= / >>>>>>> block exists."""
+    state = 0
+    start_line: int | None = None
+    for idx, line in enumerate(lines, 1):
+        if state == 0 and line.startswith("<<<<<<< "):
+            state = 1
+            start_line = idx
+        elif state == 1 and (line == "=======" or line.startswith("======= ")):
+            state = 2
+        elif state == 2 and line.startswith(">>>>>>> "):
+            return start_line
+    return None
+
+
+def _added_lines_with_lineno(root: Path, rel: str, status_code: str) -> list[tuple[int, str]]:
+    """Extracts newly added lines (lineno, content) from git diff or untracked file."""
+    full = root / rel
+    if not full.is_file():
+        return []
+    if status_code == "??":
+        raw_lines = full.read_text(encoding="utf-8", errors="replace").splitlines()
+        return list(enumerate(raw_lines, 1))
+
+    diff = _git(["diff", "-U0", "HEAD", "--", rel], root)
+    if not diff:
+        diff = _git(["diff", "-U0", "--", rel], root)
+    added: list[tuple[int, str]] = []
+    cur_line = 0
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+    for dline in diff.splitlines():
+        hm = hunk_re.match(dline)
+        if hm:
+            cur_line = int(hm.group(1))
+            continue
+        if dline.startswith("+") and not dline.startswith("+++"):
+            added.append((cur_line, dline[1:]))
+            cur_line += 1
+        elif not dline.startswith("-"):
+            cur_line += 1
+    return added
+
+
+def _run_diff_checks(md_path: Path | None, meta_path: Path) -> tuple[list[str], list[str]]:
+    """Deterministic 0-token static gate on task-touched files. Returns (errors, advisories)."""
+    errors: list[str] = []
+    advisories: list[str] = []
+
+    root = _anchor_repo_root(meta_path)
+    caller_wt = _worktree_root(Path.cwd().resolve())
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            recorded_wt = Path(meta.get("cwd", "")).resolve() if meta.get("cwd") else root
+            recorded_common = Path(meta.get("common_root", "")).resolve() if meta.get("common_root") else recorded_wt
+            caller_common = _common_repo_root(caller_wt)
+            if caller_common == recorded_common and caller_wt != recorded_wt:
+                errors.append(
+                    f"WORKTREE MISMATCH: якорь открыт в `{recorded_wt}`, но текущая команда вызвана из соседнего worktree `{caller_wt}`!"
+                )
+        except Exception:
+            pass
+
+    touched, _, _ = _git_delta(meta_path)
+    status_map = _parse_porcelain(_git(["status", "--porcelain"], root))
+
+    for rel in touched:
+        full = root / rel
+        if not full.is_file():
+            continue
+        try:
+            if full.stat().st_size > 2_000_000:
+                continue
+            raw_bytes = full.read_bytes()
+            if b"\x00" in raw_bytes[:4096]:
+                continue
+            src = raw_bytes.decode("utf-8", errors="replace")
+        except Exception:
+            continue
+
+        lines = src.splitlines()
+
+        # 1) Merge conflict markers
+        c_line = _has_real_conflict_markers(lines)
+        if c_line is not None:
+            errors.append(f"{rel}:{c_line} — оставлены маркеры git-конфликта (<<<<<<< / ======= / >>>>>>>)")
+
+        # 2) Python AST syntax check
+        if rel.endswith(".py"):
+            try:
+                ast.parse(src, filename=rel)
+            except SyntaxError as exc:
+                errors.append(f"{rel}:{exc.lineno or 1} — Python SyntaxError: {exc.msg}")
+
+        # 3) Added lines checks: debug statements & high-confidence secrets
+        st_code = status_map.get(rel, " M")
+        added_lines = _added_lines_with_lineno(root, rel, st_code)
+        is_test = _is_test_file(rel)
+
+        for lineno, content in added_lines:
+            if not is_test:
+                if rel.endswith(".py") and PY_DEBUG_RE.match(content):
+                    errors.append(f"{rel}:{lineno} — забытый отладочный вызов `{content.strip()}`")
+                elif rel.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs")) and JS_DEBUG_RE.match(content):
+                    errors.append(f"{rel}:{lineno} — забытый `debugger` в коде")
+
+            for label, pat in SECRET_PATTERNS:
+                if pat.search(content):
+                    errors.append(f"{rel}:{lineno} — похож на зашитый секрет ({label}); вынеси в env!")
+
+    # 4) Advisory: check if touched production files have high-confidence matching tests
+    if touched and md_path and md_path.exists():
+        matched_tests = _rank_tests_for_files(root, touched, min_score=80)
+        if matched_tests:
+            anchor_txt = md_path.read_text(encoding="utf-8")
+            proof_chunks = [
+                pm.group(1).lower()
+                for l in anchor_txt.splitlines()
+                if re.match(r"^\s*-\s*\[[xX]\]\s+V\d+:", l)
+                and (pm := re.search(r"\(([^()]+)\)\s*$", l))
+            ]
+            proof_keywords = ("pytest", "vitest", "passed", "test", "тест", "прогнан", "зелен", "зелён", "smoke")
+            has_test_proof = any(any(k in pc for k in proof_keywords) for pc in proof_chunks)
+            if not has_test_proof:
+                top = ", ".join(sorted(matched_tests.keys())[:4])
+                advisories.append(
+                    f"Для изменённых файлов найдены профильные тесты ({top}), но в закрытых V* не видно упоминания прогона pytest/vitest."
+                )
+
+    return errors, advisories
+
+
+def cmd_check_diff(args: argparse.Namespace) -> int:
+    slug = _resolve_slug(args.slug)
+    md_path, meta_path = _paths(slug)
+    errors, advisories = _run_diff_checks(md_path if md_path.exists() else None, meta_path)
+    touched, _, _ = _git_delta(meta_path)
+    print(f"Checked task-touched files ({len(touched)}): {', '.join(touched) if touched else '(none)'}")
+    for adv in advisories:
+        print(f"ADVISORY: {adv}")
+    if errors:
+        print("\nDIFF GATE FAILED:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    print("DIFF GATE OK: syntax, conflict markers, debug traps, secrets & worktree boundary clean.")
+    return 0
+
+
+def cmd_review_brief(args: argparse.Namespace) -> int:
+    """Builds a self-contained, zero-chat-bias prompt for a fresh read-only Evaluator subagent."""
+    slug = _resolve_slug(args.slug)
+    md_path, meta_path = _paths(slug)
+    if not md_path.exists():
+        raise SystemExit(f"Error: active anchor not found ({md_path}). Run `anchor.py init --goal ...` first.")
+
+    root = _anchor_repo_root(meta_path)
+    touched, _, reverted = _git_delta(meta_path)
+    cleaned_anchor = "\n".join(_strip_lessons_section(md_path.read_text(encoding="utf-8"))).strip()
+
+    status_map = _parse_porcelain(_git(["status", "--porcelain"], root))
+    tracked_touched = [f for f in touched if status_map.get(f) != "??"]
+    untracked_touched = [f for f in touched if status_map.get(f) == "??"]
+
+    stat_out = _git(["diff", "--stat", "HEAD", "--", *tracked_touched], root) if tracked_touched else ""
+    diff_chunks: list[str] = []
+    if tracked_touched:
+        raw_diff = _git(["diff", "-U3", "HEAD", "--", *tracked_touched], root)
+        if raw_diff:
+            diff_chunks.extend(raw_diff.splitlines())
+
+    for rel in untracked_touched:
+        full = root / rel
+        if full.is_file() and full.stat().st_size < 200_000:
+            preview = full.read_text(encoding="utf-8", errors="replace").splitlines()[:60]
+            diff_chunks.append(f"--- /dev/null\n+++ b/{rel} (new untracked file, showing up to 60 lines)")
+            diff_chunks.extend(f"+{l}" for l in preview)
+
+    max_lines = max(40, args.max_diff_lines)
+    truncated_note = ""
+    if len(diff_chunks) > max_lines:
+        omitted = len(diff_chunks) - max_lines
+        diff_chunks = diff_chunks[:max_lines]
+        truncated_note = f"\n... [diff обрезан на {omitted} строк; открой затронутые файлы напрямую read-only в `{root}`]"
+
+    reverted_warn = (
+        f"\nВНИМАНИЕ: исходно грязные файлы до старта задачи изменили статус: {', '.join(reverted)}\n"
+        if reverted
+        else ""
+    )
+
+    brief = (
+        "# Бриф для независимого холодного ревьюера (Read-Only Subagent Evaluator)\n\n"
+        "Ты — независимый ревьюер кода (read-only). Ты НЕ писал этот код и не видел переписку автора.\n"
+        "Твоя задача — без авторской предвзятости проверить реализацию по требованиям `R*` и рискам `E*` ниже.\n\n"
+        "## Что искать в первую очередь\n"
+        "1. Пропущенные пункты или неточные условия из `R*`.\n"
+        "2. Роли, права и сессии (включая служебный вход / имперсонацию — не портятся ли чужие статусы/данные).\n"
+        "3. Гонки, таймауты внешних API, повторные клики (идемпотентность), мобильный экран `390px` / WebView.\n"
+        "4. Сломанные импорты, типы, граничные `null/undefined` и нарушение контрактов существующих тестов.\n\n"
+        f"## Рабочий каталог\n`{root}`\n"
+        f"- Затронутые файлы задачи ({len(touched)}): {', '.join(touched) if touched else '(нет незакоммиченных изменений)'}\n"
+        f"{reverted_warn}\n"
+        "## Якорь требований и инвариантов\n"
+        f"{cleaned_anchor}\n\n"
+        "## Сводка git diff --stat\n"
+        f"```text\n{stat_out or '(нет diff по отслеживаемым файлам)'}\n```\n\n"
+        "## Патч изменений\n"
+        f"```diff\n{chr(10).join(diff_chunks) if diff_chunks else '(пусто)'}{truncated_note}\n```\n\n"
+        "## Формат твоего ответа (строго <= 20 строк, без воды и комплиментов)\n"
+        "- Первая строка: `ВЕРДИКТ: OK` или `ВЕРДИКТ: BLOCK`\n"
+        "- Далее только конкретные находки: `файл:строка — что сломается и при каком условии`.\n"
+    )
+
+    if args.out:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.write_text(brief, encoding="utf-8")
+        print(f"Saved cold-review brief to {out_path} ({len(brief.splitlines())} lines).")
+    else:
+        print(brief)
+    return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -676,13 +962,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if reverted:
         print("WARNING: pre-existing dirty files were altered/cleaned:", ", ".join(reverted))
 
-    if unchecked:
-        print("\nANCHOR VERIFY FAILED — unchecked items remain:", file=sys.stderr)
-        for item in unchecked:
-            print(f"  {item}", file=sys.stderr)
+    diff_errors: list[str] = []
+    diff_advisories: list[str] = []
+    if not args.skip_diff_check:
+        diff_errors, diff_advisories = _run_diff_checks(md_path, meta_path)
+        for adv in diff_advisories:
+            print(f"ADVISORY: {adv}")
+
+    if unchecked or diff_errors:
+        if unchecked:
+            print("\nANCHOR VERIFY FAILED — unchecked items remain:", file=sys.stderr)
+            for item in unchecked:
+                print(f"  {item}", file=sys.stderr)
+        if diff_errors:
+            print("\nANCHOR VERIFY FAILED — deterministic diff gate errors:", file=sys.stderr)
+            for err in diff_errors:
+                print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print("ANCHOR VERIFIED: all requirements, edge cases, and checks are marked [x].")
+    print("ANCHOR VERIFIED: all requirements, edge cases, checks [x] and static diff gate clean.")
     return 0
 
 
@@ -700,8 +998,199 @@ def cmd_clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def _replace_marker_block(existing: str, snippet: str) -> str:
+    snippet_clean = snippet.strip()
+    if HARNESS_MARKER_START in existing and HARNESS_MARKER_END in existing:
+        start_idx = existing.index(HARNESS_MARKER_START)
+        end_idx = existing.index(HARNESS_MARKER_END) + len(HARNESS_MARKER_END)
+        return existing[:start_idx] + snippet_clean + existing[end_idx:]
+    sep = "" if not existing.strip() else ("\n" if existing.endswith("\n\n") else ("\n\n" if not existing.endswith("\n") else "\n"))
+    return existing + sep + snippet_clean + "\n"
+
+
+def _run_installed_smoke(anchor_bin: Path, plugin_scripts_dir: Path) -> None:
+    smoke_dir = Path(tempfile.mkdtemp(prefix="harness-update-smoke-"))
+    try:
+        subprocess.run(
+            [sys.executable, str(anchor_bin), "init", "--goal", "Update smoke", "--req", "Verify v4"],
+            cwd=str(smoke_dir),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        pre_hook = plugin_scripts_dir / "hook_pre_compact.py"
+        if pre_hook.is_file():
+            res = subprocess.run(
+                [sys.executable, str(pre_hook)],
+                input=json.dumps({"cwd": str(smoke_dir)}),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if "HARNESS-ANCHOR" not in res.stdout:
+                raise RuntimeError("PreCompact hook smoke test did not emit HARNESS-ANCHOR")
+
+        stop_hook = plugin_scripts_dir / "hook_stop.py"
+        if stop_hook.is_file():
+            res_block = subprocess.run(
+                [sys.executable, str(stop_hook)],
+                input=json.dumps({"cwd": str(smoke_dir), "last_assistant_message": "Готово."}),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if '"decision": "block"' not in res_block.stdout:
+                raise RuntimeError("Stop hook smoke test failed to block unchecked R1")
+
+        pre_tool = plugin_scripts_dir / "hook_pre_tool_use.py"
+        if pre_tool.is_file():
+            res_allow = subprocess.run(
+                [sys.executable, str(pre_tool)],
+                input=json.dumps(
+                    {
+                        "cwd": str(smoke_dir),
+                        "workspace_cwd": str(smoke_dir),
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "Write",
+                        "tool_input": {"file_path": str(smoke_dir / "ok.txt")},
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if res_allow.stdout.strip():
+                raise RuntimeError(f"PreToolUse hook unexpectedly blocked local file: {res_allow.stdout}")
+
+        subprocess.run(
+            [sys.executable, str(anchor_bin), "done", "R1", "E1..E3", "V1..V2", "--proof", "smoke passed"],
+            cwd=str(smoke_dir),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [sys.executable, str(anchor_bin), "verify"],
+            cwd=str(smoke_dir),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [sys.executable, str(anchor_bin), "clean"],
+            cwd=str(smoke_dir),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        shutil.rmtree(smoke_dir, ignore_errors=True)
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    """1-command self-updater from Evgeny-Zverik/codex-kit (or --source-dir) with backup & smoke test."""
+    home = Path(os.environ.get("HOME", str(Path.home()))).resolve()
+    codex_dir = home / ".codex"
+    skill_dst = codex_dir / "skills" / "harness-anchor"
+    guard_dst = home / ".local" / "share" / "codex-harness-guard" / "marketplace"
+    agents_md = codex_dir / "AGENTS.md"
+
+    temp_clone: Path | None = None
+    try:
+        if args.source_dir:
+            src_root = Path(args.source_dir).expanduser().resolve()
+        else:
+            temp_clone = Path(tempfile.mkdtemp(prefix="codex-kit-update-"))
+            clone_res = subprocess.run(
+                ["git", "clone", "--depth", "1", "--branch", args.branch, args.repo, str(temp_clone)],
+                capture_output=True,
+                text=True,
+                timeout=45,
+                check=False,
+            )
+            if clone_res.returncode != 0:
+                raise SystemExit(f"Error cloning {args.repo}:\n{clone_res.stderr.strip()}")
+            src_root = temp_clone
+
+        skill_src = src_root / "skills" / "harness-anchor"
+        guard_src = src_root / "plugins" / "codex-harness-guard" / "marketplace"
+        snippet_src = src_root / "snippets" / "AGENTS.harness-anchor.md"
+        for req_path in (skill_src, guard_src, snippet_src):
+            if not req_path.exists():
+                raise SystemExit(f"Error: expected path missing in codex-kit source: {req_path}")
+
+        rev = _git(["rev-parse", "--short", "HEAD"], src_root) or "local"
+        if args.dry_run:
+            print(f"[DRY-RUN] Ready to update from {src_root} ({rev}):")
+            print(f"  - Skill  -> {skill_dst}")
+            print(f"  - Guard  -> {guard_dst}")
+            print(f"  - Rules  -> {agents_md} (markers {HARNESS_MARKER_START}..end)")
+            return 0
+
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_dir = codex_dir / "backups" / f"codex-kit-update-{ts}"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        if agents_md.is_file():
+            shutil.copy2(agents_md, backup_dir / "AGENTS.md")
+        if skill_dst.is_dir():
+            shutil.copytree(skill_dst, backup_dir / "harness-anchor.prev")
+        if guard_dst.is_dir():
+            shutil.copytree(guard_dst, backup_dir / "marketplace.prev")
+
+        # 1) Update global skill
+        skill_dst.parent.mkdir(parents=True, exist_ok=True)
+        if skill_dst.exists():
+            shutil.rmtree(skill_dst)
+        shutil.copytree(skill_src, skill_dst)
+        (skill_dst / "scripts" / "anchor.py").chmod(0o755)
+
+        # Optional: keep project-local mirror in lockstep if present
+        updated_local_mirror = ""
+        if not args.global_only:
+            wt = _worktree_root(Path.cwd().resolve())
+            local_mirror = wt / ".agents" / "skills" / "harness-anchor"
+            if (local_mirror / "scripts" / "anchor.py").is_file() and local_mirror.resolve() != skill_dst.resolve():
+                shutil.rmtree(local_mirror)
+                shutil.copytree(skill_src, local_mirror)
+                (local_mirror / "scripts" / "anchor.py").chmod(0o755)
+                updated_local_mirror = str(local_mirror)
+
+        # 2) Update local plugin hooks
+        guard_dst.parent.mkdir(parents=True, exist_ok=True)
+        if guard_dst.exists():
+            shutil.rmtree(guard_dst)
+        shutil.copytree(guard_src, guard_dst)
+        scripts_dir = guard_dst / "plugin" / "scripts"
+        for py_hook in scripts_dir.glob("*.py"):
+            py_hook.chmod(0o755)
+
+        # 3) Update marker block in ~/.codex/AGENTS.md without disturbing designer or personal rules
+        snippet_txt = snippet_src.read_text(encoding="utf-8")
+        existing_agents = agents_md.read_text(encoding="utf-8") if agents_md.is_file() else ""
+        agents_md.parent.mkdir(parents=True, exist_ok=True)
+        agents_md.write_text(_replace_marker_block(existing_agents, snippet_txt), encoding="utf-8")
+
+        # 4) Smoke test installed artifacts
+        _run_installed_smoke(skill_dst / "scripts" / "anchor.py", scripts_dir)
+
+        print(f"Updated harness-anchor + harness-guard to {rev}!")
+        print(f"  Backup : {backup_dir}")
+        print(f"  Skill  : {skill_dst}")
+        if updated_local_mirror:
+            print(f"  Mirror : {updated_local_mirror}")
+        print(f"  Hooks  : {guard_dst}")
+        print(f"  AGENTS : {agents_md}")
+        print("Перезапустите приложение Codex (и при запросе доверия к обновлённым хукам нажмите «Разрешить / Trust»).")
+        return 0
+    finally:
+        if temp_clone and temp_clone.exists():
+            shutil.rmtree(temp_clone, ignore_errors=True)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Harness Anchor v3: working memory, AST outline, test impact & handoff")
+    parser = argparse.ArgumentParser(
+        description="Harness Anchor v4: working memory, AST outline, test impact, cold review brief, diff gate & updater"
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_init = sub.add_parser("init")
@@ -710,9 +1199,15 @@ def main() -> int:
     p_init.add_argument("--req", action="append")
     p_init.add_argument("--edge", action="append")
     p_init.add_argument("--verify", action="append")
+    p_init.add_argument("--no-ptr", action="store_true", help="Do not overwrite current worktree default pointer")
     p_init.set_defaults(func=cmd_init)
 
-    for name, fn in (("add-req", cmd_add_req), ("add-fact", cmd_add_fact), ("dead-end", cmd_dead_end), ("add-verify", cmd_add_verify)):
+    for name, fn in (
+        ("add-req", cmd_add_req),
+        ("add-fact", cmd_add_fact),
+        ("dead-end", cmd_dead_end),
+        ("add-verify", cmd_add_verify),
+    ):
         p = sub.add_parser(name)
         p.add_argument("args", nargs="+")
         p.set_defaults(func=fn)
@@ -741,10 +1236,36 @@ def main() -> int:
     p_learn.add_argument("text", nargs="+")
     p_learn.set_defaults(func=cmd_learn)
 
-    for name, fn in (("status", cmd_status), ("verify", cmd_verify), ("clean", cmd_clean)):
-        p = sub.add_parser(name)
-        p.add_argument("slug", nargs="?", default=None)
-        p.set_defaults(func=fn)
+    p_cd = sub.add_parser("check-diff")
+    p_cd.add_argument("slug", nargs="?", default=None)
+    p_cd.set_defaults(func=cmd_check_diff)
+
+    p_rb = sub.add_parser("review-brief")
+    p_rb.add_argument("slug", nargs="?", default=None)
+    p_rb.add_argument("--max-diff-lines", type=int, default=260)
+    p_rb.add_argument("--out", default="")
+    p_rb.set_defaults(func=cmd_review_brief)
+
+    p_up = sub.add_parser("update")
+    p_up.add_argument("--repo", default=DEFAULT_KIT_REPO)
+    p_up.add_argument("--branch", default="main")
+    p_up.add_argument("--source-dir", default="")
+    p_up.add_argument("--global-only", action="store_true")
+    p_up.add_argument("--dry-run", action="store_true")
+    p_up.set_defaults(func=cmd_update)
+
+    p_st = sub.add_parser("status")
+    p_st.add_argument("slug", nargs="?", default=None)
+    p_st.set_defaults(func=cmd_status)
+
+    p_ve = sub.add_parser("verify")
+    p_ve.add_argument("slug", nargs="?", default=None)
+    p_ve.add_argument("--skip-diff-check", action="store_true")
+    p_ve.set_defaults(func=cmd_verify)
+
+    p_cl = sub.add_parser("clean")
+    p_cl.add_argument("slug", nargs="?", default=None)
+    p_cl.set_defaults(func=cmd_clean)
 
     args = parser.parse_args()
     return args.func(args)

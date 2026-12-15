@@ -1,7 +1,7 @@
 {
   "name": "harness-guard",
-  "version": "1.0.0",
-  "description": "Zero-bloat PreCompact & smart Stop hooks for harness-anchor working memory (0 MCP tools).",
+  "version": "1.1.0",
+  "description": "Zero-bloat PreToolUse worktree guard, PreCompact & smart Stop hooks for harness-anchor working memory (0 MCP tools).",
   "author": {
     "name": "Local Harness"
   },
@@ -9,11 +9,12 @@
   "hooks": "./hooks/hooks.codex.json",
   "interface": {
     "displayName": "Harness Guard",
-    "shortDescription": "Preserves task anchor across compaction & checks completion",
-    "longDescription": "Lightweight local hooks: injects active /tmp/harness-anchor-*.md before context compaction and reminds once on Stop if unchecked [ ] items remain (never blocks questions).",
+    "shortDescription": "Worktree leak guard, compaction memory & completion check",
+    "longDescription": "Lightweight local hooks: prevents cross-worktree file writes on PreToolUse, injects active /tmp/harness-anchor-*.md before context compaction, and reminds once on Stop if unchecked [ ] items remain (never blocks questions).",
     "developerName": "Local Harness",
     "category": "Developer Tools",
     "capabilities": [
+      "Worktree boundary guard",
       "Compaction memory anchor",
       "Pre-reply checklist guard"
     ],
