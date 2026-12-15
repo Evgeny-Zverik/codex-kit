@@ -8,11 +8,10 @@ import json
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
-TMP_DIR = Path("/tmp") if sys.platform != "win32" else Path(tempfile.gettempdir())
+TMP_DIR = Path("/tmp")
 MAX_AGE_SEC = 6 * 3600
 CHECKBOX_RE = re.compile(r"^\s*-\s*\[ \]\s+([A-Za-z]+\d+:.*)$")
 QUESTION_HINTS = (

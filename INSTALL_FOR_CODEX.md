@@ -172,8 +172,11 @@ STOP_HOOK="$HOME/.local/share/codex-harness-guard/marketplace/plugin/scripts/hoo
   STOP_ASK="$(printf '{"cwd":"%s","last_assistant_message":"Делаем так?"}' "$SMOKE_DIR" | python3 "$STOP_HOOK")"
   [ -z "$STOP_ASK" ] || { echo "Stop hook unexpectedly blocked a question"; exit 1; }
 
-  # 4. Закрытие и очистка якоря
-  python3 "$ANCHOR" done R1 "ok"
+  # 4. Проверка outline, dead-end, пакетного done и verify
+  python3 "$ANCHOR" outline "$ANCHOR" >/dev/null
+  python3 "$ANCHOR" dead-end "Тестовый тупик" >/dev/null
+  python3 "$ANCHOR" done R1 E1..E3 V1..V2 --proof "smoke ok"
+  python3 "$ANCHOR" verify >/dev/null
   python3 "$ANCHOR" clean
 )
 

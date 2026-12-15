@@ -13,11 +13,11 @@ flowchart TB
     User["Пользователь / задача в Codex"] --> Rules["~/.codex/AGENTS.md\nСогласование до кода + запуск $harness-anchor"]
     Rules --> Skill["Скилл harness-anchor\n~/.codex/skills/harness-anchor/SKILL.md"]
 
-    Skill --> CLI["scripts/anchor.py\ninit · impact · add-req · add-fact · learn · done · verify · clean"]
+    Skill --> CLI["scripts/anchor.py\ninit · outline · impact · add-req · add-fact · dead-end · learn · done · handoff · verify · clean"]
 
     CLI --> Anchor["Активный якорь worktree\n/tmp/harness-anchor-<slug>.md + .json"]
-    CLI --> Lessons["Память граблей проекта\n.agents/lessons.md (лимит 25 строк)"]
-    CLI --> Tests["Автопоиск тестов\ngit ls-files + git grep"]
+    CLI --> Lessons["Память граблей проекта\n.agents/lessons.md (общий для всех git-worktree, до 25 строк)"]
+    CLI --> Tests["Автопоиск тестов\nумное ранжирование по модулям и импортам (без шума)"]
 
     subgraph Guard["Плагин harness-guard (~/.local/share/codex-harness-guard)"]
         PreCompact["Хук PreCompact\nhook_pre_compact.py"]

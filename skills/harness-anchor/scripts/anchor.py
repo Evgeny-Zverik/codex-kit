@@ -1,20 +1,31 @@
 #!/usr/bin/env python3
-"""External working-memory, test-impact & git-baseline manager for AI coding agents."""
+"""External working-memory, AST outline, test-impact, dead-end & handoff manager for coding agents."""
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import re
 import subprocess
 import sys
-import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-TMP_DIR = Path("/tmp") if sys.platform != "win32" else Path(tempfile.gettempdir())
+TMP_DIR = Path("/tmp")
 CHECKBOX_RE = re.compile(r"^(\s*-\s*\[)([ xX])(\]\s+)([A-Za-z]+\d+)?(.*)$")
+RANGE_ID_RE = re.compile(r"^([A-Za-z]+)(\d+)(?:\.\.|-)\1?(\d+)$")
+SINGLE_ID_RE = re.compile(r"^[A-Za-z]+\d+$")
 MAX_LESSONS = 25
+
+GENERIC_STEMS = {
+    "index", "page", "route", "layout", "main", "base", "init", "utils", "helpers",
+    "common", "shared", "types", "models", "schemas", "config", "deps", "client",
+    "server", "admin", "users", "user", "company", "table", "button", "dialog",
+    "modal", "card", "form", "list", "item", "view", "panel", "data", "api", "app",
+}
+IGNORED_TEST_NAMES = {"conftest.py", "__init__.py", "setup.ts", "setup.js", "vitest.setup.ts"}
 
 
 def _git(args: list[str], cwd: Path) -> str:
@@ -35,6 +46,18 @@ def _git(args: list[str], cwd: Path) -> str:
 def _worktree_root(cwd: Path) -> Path:
     top = _git(["rev-parse", "--show-toplevel"], cwd)
     return Path(top).resolve() if top else cwd.resolve()
+
+
+def _common_repo_root(cwd: Path) -> Path:
+    """Resolves the primary repository root shared across all linked git worktrees."""
+    wt = _worktree_root(cwd)
+    common = _git(["rev-parse", "--git-common-dir"], wt)
+    if not common:
+        return wt
+    common_path = (wt / common).resolve() if not Path(common).is_absolute() else Path(common).resolve()
+    if common_path.name == ".git":
+        return common_path.parent
+    return wt
 
 
 def _cwd_key(cwd: Path) -> str:
@@ -81,18 +104,25 @@ def _parse_porcelain(raw: str) -> dict[str, str]:
 
 
 def _lessons_file(cwd: Path) -> Path:
-    return _worktree_root(cwd) / ".agents" / "lessons.md"
+    return _common_repo_root(cwd) / ".agents" / "lessons.md"
+
+
+def _handoff_file(cwd: Path) -> Path:
+    return _worktree_root(cwd) / ".agents" / "handoff.md"
 
 
 def _read_lessons(cwd: Path) -> list[str]:
-    lf = _lessons_file(cwd)
-    if not lf.exists():
-        return []
-    items = [
-        line.strip()
-        for line in lf.read_text(encoding="utf-8").splitlines()
-        if line.strip().startswith("- ")
-    ]
+    candidates = [_lessons_file(cwd), _worktree_root(cwd) / ".agents" / "lessons.md"]
+    seen: set[str] = set()
+    items: list[str] = []
+    for lf in candidates:
+        if not lf.exists():
+            continue
+        for line in lf.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s.startswith("- ") and s not in seen:
+                seen.add(s)
+                items.append(s)
     return items[-MAX_LESSONS:]
 
 
@@ -111,6 +141,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "slug": slug,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "cwd": str(root),
+        "common_root": str(_common_repo_root(cwd)),
         "branch": branch,
         "head": head,
         "baseline_dirty": baseline,
@@ -125,7 +156,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "Сбой, повтор, идемпотентность и сохранение контрактов существующих тестов",
     ]
     verifies = args.verify or [
-        "Целевые тесты / lint / typecheck затронутых модулей",
+        "Целевые тесты (тихий запуск) / lint / typecheck затронутых модулей",
         "Сверка git status и git diff со снимком до начала работы",
     ]
 
@@ -133,14 +164,20 @@ def cmd_init(args: argparse.Namespace) -> int:
     if len(baseline) > 12:
         pre_dirty += f" (+{len(baseline) - 12} ещё)"
 
-    lessons = _read_lessons(root)
-    lesson_block = ["", "## Известные грабли проекта (.agents/lessons.md)", *lessons] if lessons else []
+    lessons = _read_lessons(cwd)
+    lesson_block = ["", "## Известные грабли проекта (общие для всех worktree)", *lessons] if lessons else []
+
+    handoff = _handoff_file(cwd)
+    handoff_block: list[str] = []
+    if handoff.exists() and (time.time() - handoff.stat().st_mtime) < 7 * 86400:
+        handoff_block = ["", f"- Предыдущая передача смены найдена: `{handoff}` (прочитай при продолжении ветки)"]
 
     lines = [
         f"# Anchor: {slug}",
         f"- Цель: {args.goal.strip()}",
         f"- База: ветка `{branch}` (`{head}`), каталог `{root}`",
         f"- Чужие/исходные правки до старта (НЕ затирать): {pre_dirty}",
+        *handoff_block,
         *lesson_block,
         "",
         "## Требования и уточнения (дописывай КАЖДОЕ новое условие из чата!)",
@@ -148,6 +185,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         "",
         "## Факты из кода и контракты тестов (файл:строка — инвариант)",
         "- (записывай сюда найденные места, чтобы не перечитывать файлы заново)",
+        "",
+        "## Тупики / не повторять",
+        "- (фиксируй отвергнутые или сломавшие тесты подходы через `anchor.py dead-end`)",
         "",
         "## Риски и крайние сценарии",
         *[f"- [ ] E{i}: {e.strip()}" for i, e in enumerate(edges, 1)],
@@ -157,14 +197,23 @@ def cmd_init(args: argparse.Namespace) -> int:
         "",
     ]
     md_path.write_text("\n".join(lines), encoding="utf-8")
-    print(f"Created anchor: {md_path} (worktree bound: `anchor.py status` works without slug)")
+    print(f"Created anchor: {md_path} (lessons loaded: {len(lessons)})")
     return 0
 
 
-def _append_to_section(md_path: Path, header_prefix: str, item_prefix: str | None, text: str) -> str:
+def _ensure_section(lines: list[str], header_prefix: str, full_header: str, before_prefix: str = "## Риски") -> list[str]:
+    if any(l.startswith(header_prefix) for l in lines):
+        return lines
+    idx = next((i for i, l in enumerate(lines) if l.startswith(before_prefix)), len(lines))
+    return [*lines[:idx], full_header, "", *lines[idx:]]
+
+
+def _append_to_section(md_path: Path, header_prefix: str, item_prefix: str | None, text: str, full_header: str = "") -> str:
     if not md_path.exists():
         raise SystemExit(f"Error: anchor not found: {md_path} (run `anchor.py init --goal ...` first)")
     lines = md_path.read_text(encoding="utf-8").splitlines()
+    if full_header:
+        lines = _ensure_section(lines, header_prefix, full_header)
     sec_idx = next((i for i, l in enumerate(lines) if l.startswith(header_prefix)), None)
     if sec_idx is None:
         raise SystemExit(f"Error: section '{header_prefix}' not found in {md_path}")
@@ -174,7 +223,7 @@ def _append_to_section(md_path: Path, header_prefix: str, item_prefix: str | Non
         lines = [
             l
             for i, l in enumerate(lines)
-            if not (sec_idx < i < end_tmp and l.strip().startswith("- (записывай сюда"))
+            if not (sec_idx < i < end_tmp and (l.strip().startswith("- (записывай") or l.strip().startswith("- (фиксируй")))
         ]
         sec_idx = next(i for i, l in enumerate(lines) if l.startswith(header_prefix))
 
@@ -184,7 +233,6 @@ def _append_to_section(md_path: Path, header_prefix: str, item_prefix: str | Non
         insert_at -= 1
 
     if item_prefix:
-        # Deduplicate identical check text
         for existing in lines[sec_idx + 1 : end_idx]:
             if text.strip() in existing:
                 return existing.strip()
@@ -226,6 +274,13 @@ def cmd_add_fact(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dead_end(args: argparse.Namespace) -> int:
+    slug, text = _pop_slug_and_text(args.args)
+    md_path, _ = _paths(slug)
+    print("Recorded dead-end:", _append_to_section(md_path, "## Тупики", None, text, full_header="## Тупики / не повторять"))
+    return 0
+
+
 def cmd_add_verify(args: argparse.Namespace) -> int:
     slug, text = _pop_slug_and_text(args.args)
     md_path, _ = _paths(slug)
@@ -233,40 +288,86 @@ def cmd_add_verify(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_done(args: argparse.Namespace) -> int:
-    cwd = Path.cwd().resolve()
-    parts = args.args
-    if not parts:
-        raise SystemExit("Usage: anchor.py done [slug] <ID> [proof]")
-    if re.fullmatch(r"[A-Za-z]+\d+", parts[0]):
-        slug = _resolve_slug(None, cwd)
-        target = parts[0].upper()
-        proof_raw = " ".join(parts[1:]).strip()
-    else:
-        if len(parts) < 2:
-            raise SystemExit("Usage: anchor.py done [slug] <ID> [proof]")
-        slug = _resolve_slug(parts[0], cwd)
-        target = parts[1].upper()
-        proof_raw = " ".join(parts[2:]).strip()
+def _expand_ids(tokens: list[str]) -> list[str]:
+    expanded: list[str] = []
+    for tok in tokens:
+        for part in tok.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            rm = RANGE_ID_RE.fullmatch(part)
+            if rm:
+                prefix, start, end = rm.group(1).upper(), int(rm.group(2)), int(rm.group(3))
+                step = 1 if end >= start else -1
+                for n in range(start, end + step, step):
+                    expanded.append(f"{prefix}{n}")
+            elif SINGLE_ID_RE.fullmatch(part):
+                expanded.append(part.upper())
+            else:
+                return []
+    return expanded
 
-    md_path, _ = _paths(slug)
+
+def cmd_done(args: argparse.Namespace) -> int:
+    """Supports single or batch IDs + ranges:
+    `anchor.py done R1 R2 E1..E3 V1 --proof "pytest passed"`
+    or backward-compatible `anchor.py done [slug] R1 "proof text"`."""
+    cwd = Path.cwd().resolve()
+    parts = list(args.args)
+    if not parts:
+        raise SystemExit("Usage: anchor.py done [slug] <ID...> [--proof '...'] [proof]")
+
+    slug: str | None = None
+    if not SINGLE_ID_RE.fullmatch(parts[0]) and not RANGE_ID_RE.fullmatch(parts[0]):
+        cand_md, _ = _paths(parts[0])
+        if cand_md.exists():
+            slug = _slugify(parts.pop(0))
+
+    resolved_slug = _resolve_slug(slug, cwd)
+    md_path, _ = _paths(resolved_slug)
     if not md_path.exists():
         raise SystemExit(f"Error: anchor not found: {md_path}")
+
+    id_tokens: list[str] = []
+    trailing_proof: list[str] = []
+    for i, tok in enumerate(parts):
+        if not trailing_proof and _expand_ids([tok]):
+            id_tokens.append(tok)
+        else:
+            trailing_proof = parts[i:]
+            break
+
+    targets = set(_expand_ids(id_tokens))
+    if not targets:
+        raise SystemExit("Usage: anchor.py done [slug] <ID...> [--proof '...']")
+
+    proof_raw = (args.proof or " ".join(trailing_proof)).strip()
     proof = f" ({proof_raw})" if proof_raw else ""
-    updated = False
+
+    matched: set[str] = set()
     out: list[str] = []
     for line in md_path.read_text(encoding="utf-8").splitlines():
         m = CHECKBOX_RE.match(line)
-        if m and (m.group(4) or "").upper() == target:
-            out.append(f"{m.group(1)}x{m.group(3)}{m.group(4)}{m.group(5)}{proof}")
-            updated = True
+        tag = (m.group(4) or "").upper() if m else ""
+        if m and tag in targets:
+            base_text = re.sub(r"\s+\([^()]+\)\s*$", "", m.group(5)) if proof else m.group(5)
+            out.append(f"{m.group(1)}x{m.group(3)}{m.group(4)}{base_text}{proof}")
+            matched.add(tag)
         else:
             out.append(line)
-    if not updated:
-        raise SystemExit(f"Error: checkbox '{target}' not found in {md_path}")
+
+    missing = sorted(targets - matched)
+    if missing:
+        raise SystemExit(f"Error: checkbox ID(s) not found in {md_path.name}: {', '.join(missing)}")
     md_path.write_text("\n".join(out) + "\n", encoding="utf-8")
-    print(f"Marked {target} as done in {md_path.name}.")
+    print(f"Marked {', '.join(sorted(matched))} as done in {md_path.name}.")
     return 0
+
+
+def _norm_tokens(name: str) -> list[str]:
+    clean = re.sub(r"\.(test|spec)$", "", name.lower())
+    clean = re.sub(r"^test_|_test$", "", clean)
+    return [t for t in re.split(r"[^a-z0-9]+", clean) if t]
 
 
 def cmd_impact(args: argparse.Namespace) -> int:
@@ -279,10 +380,12 @@ def cmd_impact(args: argparse.Namespace) -> int:
     test_candidates = [
         f
         for f in tracked
-        if ("__tests__/" in f or "/tests/" in f or f.startswith("tests/") or ".test." in f or ".spec." in f or "/test_" in f)
+        if Path(f).name not in IGNORED_TEST_NAMES
+        and ("__tests__/" in f or "/tests/" in f or f.startswith("tests/") or ".test." in f or ".spec." in f or Path(f).name.startswith("test_"))
+        and f.endswith((".py", ".ts", ".tsx", ".js", ".jsx"))
     ]
 
-    found_tests: set[str] = set()
+    overall_ranked: dict[str, int] = {}
     for raw_target in args.files:
         p = Path(raw_target)
         full = (cwd / p).resolve() if not p.is_absolute() else p.resolve()
@@ -290,38 +393,218 @@ def cmd_impact(args: argparse.Namespace) -> int:
             rel = str(full.relative_to(root))
         except ValueError:
             rel = str(p)
+
+        is_py = rel.endswith(".py")
         stem = Path(rel).stem
         if stem in {"index", "page", "route", "layout"} and Path(rel).parent.name:
             stem = Path(rel).parent.name
+        stem_low = stem.lower()
+        stem_norm = re.sub(r"[^a-z0-9]+", "_", stem_low).strip("_")
+        target_tokens = [t for t in _norm_tokens(stem_low) if t not in GENERIC_STEMS]
 
         line_info = ""
         if full.is_file():
             lc = sum(1 for _ in full.open("rb"))
-            warn = " [LARGE >250 lines: use grep + narrow line slices!]" if lc > 250 else ""
+            warn = " [LARGE >250 lines: run `anchor.py outline` first!]" if lc > 250 else ""
             line_info = f" ({lc} lines{warn})"
         print(f"Target: {rel}{line_info}")
 
-        # 1) Name match
-        direct = [t for t in test_candidates if stem.lower() in Path(t).name.lower()]
-        # 2) Reference match via git grep
-        grepped: list[str] = []
-        if len(stem) >= 3:
-            search_paths = [p for p in ("backend/tests", "frontend") if (root / p).exists()] or ["."]
-            hits = _git(["grep", "-l", stem, "--", *search_paths], root)
-            grepped = [h for h in hits.splitlines() if h in test_candidates]
+        scores: dict[str, int] = {}
+        compatible = [t for t in test_candidates if t.endswith(".py") == is_py]
 
-        matched = sorted(set(direct + grepped))[:8]
-        if matched:
-            for m in matched:
-                print(f"  -> test: {m}")
-                found_tests.add(m)
+        # 1) Exact & token filename scoring
+        for cand in compatible:
+            cname = Path(cand).stem.lower()
+            cnorm = re.sub(r"\.(test|spec)$", "", cname)
+            cnorm = re.sub(r"^test_|_test$", "", cnorm)
+            cnorm_u = re.sub(r"[^a-z0-9]+", "_", cnorm).strip("_")
+            if cnorm_u == stem_norm:
+                scores[cand] = max(scores.get(cand, 0), 140)
+            elif stem_norm and len(stem_norm) >= 4 and stem_low not in GENERIC_STEMS and stem_norm in cnorm_u:
+                scores[cand] = max(scores.get(cand, 0), 80)
+            elif len(target_tokens) >= 2:
+                ctoks = set(_norm_tokens(cname))
+                overlap = [t for t in target_tokens if t in ctoks]
+                if len(overlap) == len(target_tokens):
+                    scores[cand] = max(scores.get(cand, 0), 75)
+                elif len(overlap) >= 1 and any(len(t) >= 5 or t in {"hh", "avito", "crm", "pwa"} for t in overlap):
+                    scores[cand] = max(scores.get(cand, 0), 45)
+
+        # 2) Precise import / module reference match (no loose short substrings!)
+        import_patterns: list[str] = []
+        if is_py and "app/" in rel:
+            mod_part = rel.split("app/", 1)[1].removesuffix(".py").replace("/", ".")
+            import_patterns.append(f"app.{mod_part}")
+            parent_pkg = "app." + ".".join(mod_part.split(".")[:-1]) if "." in mod_part else "app"
+            if stem_low not in GENERIC_STEMS:
+                import_patterns.append(f"{parent_pkg}.*{stem}")
+        elif not is_py and len(stem) >= 5 and stem_low not in GENERIC_STEMS:
+            parent_dir = Path(rel).parent.name
+            import_patterns.append(f"{parent_dir}/{stem}" if parent_dir else stem)
+
+        for pat in import_patterns:
+            search_dirs = ["backend/tests"] if is_py and (root / "backend/tests").exists() else (["frontend"] if not is_py and (root / "frontend").exists() else ["."])
+            hits = _git(["grep", "-l", "-E", pat, "--", *search_dirs], root).splitlines()
+            for h in hits:
+                if h in compatible:
+                    scores[h] = scores.get(h, 0) + 55
+
+        ranked = sorted(scores.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))
+        strong = [(f, sc) for f, sc in ranked if sc >= 55][:5] or ranked[:3]
+        if strong:
+            for m, sc in strong:
+                print(f"  -> [{sc:3d}] {m}")
+                overall_ranked[m] = max(overall_ranked.get(m, 0), sc)
         else:
             print("  -> (no direct test file matched)")
 
-    if found_tests and md_path.exists():
-        short_list = ", ".join(sorted(found_tests)[:5])
-        added = _append_to_section(md_path, "## Проверки", "V", f"Прогнать связанные тесты: {short_list}")
-        print(f"Anchor updated: {added}")
+    if overall_ranked:
+        top_tests = [f for f, _ in sorted(overall_ranked.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))[:5]]
+        py_tests = [t for t in top_tests if t.endswith(".py")]
+        fe_tests = [t for t in top_tests if not t.endswith(".py")]
+        cmds: list[str] = []
+        if py_tests:
+            rel_py = [t.removeprefix("backend/") for t in py_tests]
+            cmds.append(f"cd backend && ../.venv/bin/python -m pytest -q --tb=short --disable-warnings {' '.join(rel_py)}")
+        if fe_tests:
+            rel_fe = [t.removeprefix("frontend/") for t in fe_tests]
+            cmds.append(f"cd frontend && npx vitest run {' '.join(rel_fe)}")
+        for c in cmds:
+            print(f"Quiet run: {c}")
+        if md_path.exists():
+            added = _append_to_section(md_path, "## Проверки", "V", f"Прогнать целевые тесты: {', '.join(top_tests)}")
+            print(f"Anchor updated: {added}")
+    return 0
+
+
+def _outline_python(path: Path, limit: int) -> list[str]:
+    src = path.read_text(encoding="utf-8", errors="replace")
+    total = len(src.splitlines())
+    try:
+        tree = ast.parse(src, filename=str(path))
+    except SyntaxError as exc:
+        return [f"{path} ({total} lines) — SyntaxError: {exc}"]
+
+    out = [f"=== {path} ({total} lines) ==="]
+    items: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            end = getattr(node, "end_lineno", node.lineno)
+            items.append(f"  L{node.lineno:4d}-L{end:<4d} class {node.name}")
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    send = getattr(sub, "end_lineno", sub.lineno)
+                    kind = "async def" if isinstance(sub, ast.AsyncFunctionDef) else "def"
+                    args = ", ".join(a.arg for a in sub.args.args[:5])
+                    if len(sub.args.args) > 5:
+                        args += ", ..."
+                    items.append(f"    L{sub.lineno:4d}-L{send:<4d} .{sub.name}({args}) [{kind}]")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            end = getattr(node, "end_lineno", node.lineno)
+            route = ""
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute):
+                    method = dec.func.attr.upper()
+                    if method in {"GET", "POST", "PUT", "DELETE", "PATCH"} and dec.args and isinstance(dec.args[0], ast.Constant):
+                        route = f" [@{method} {dec.args[0].value}]"
+            kind = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+            args = ", ".join(a.arg for a in node.args.args[:5])
+            if len(node.args.args) > 5:
+                args += ", ..."
+            items.append(f"  L{node.lineno:4d}-L{end:<4d} {kind} {node.name}({args}){route}")
+    if len(items) > limit:
+        out.extend(items[:limit])
+        out.append(f"  ... (+{len(items) - limit} more symbols; pass --all to show everything)")
+    else:
+        out.extend(items)
+    return out
+
+
+TS_DECL_RE = re.compile(
+    r"^\s*(export\s+default\s+function|export\s+async\s+function|export\s+function|async\s+function|function|export\s+class|class|export\s+type|export\s+interface|export\s+const)\s+([A-Za-z0-9_]+)"
+)
+
+
+def _outline_ts(path: Path, limit: int) -> list[str]:
+    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    total = len(raw_lines)
+    out = [f"=== {path} ({total} lines) ==="]
+    hits: list[tuple[int, str, str]] = []
+    for idx, line in enumerate(raw_lines, 1):
+        # Only top-level or single-indent declarations
+        if len(line) - len(line.lstrip(" ")) > 2:
+            continue
+        m = TS_DECL_RE.match(line)
+        if m:
+            kw = re.sub(r"\s+", " ", m.group(1).strip())
+            name = m.group(2)
+            hits.append((idx, kw, name))
+
+    items: list[str] = []
+    for i, (lineno, kw, name) in enumerate(hits):
+        next_line = hits[i + 1][0] - 1 if i + 1 < len(hits) else total
+        span = f"L{lineno:4d}-L{next_line:<4d}" if "function" in kw or "class" in kw else f"L{lineno:4d}      "
+        items.append(f"  {span} {kw} {name}")
+
+    if len(items) > limit:
+        out.extend(items[:limit])
+        out.append(f"  ... (+{len(items) - limit} more symbols; pass --all to show everything)")
+    else:
+        out.extend(items)
+    return out
+
+
+def cmd_outline(args: argparse.Namespace) -> int:
+    limit = 9999 if args.all else 55
+    for raw in args.files:
+        p = Path(raw)
+        if not p.is_file():
+            print(f"File not found: {raw}", file=sys.stderr)
+            continue
+        if p.suffix == ".py":
+            lines = _outline_python(p, limit)
+        else:
+            lines = _outline_ts(p, limit)
+        print("\n".join(lines))
+    return 0
+
+
+def cmd_handoff(args: argparse.Namespace) -> int:
+    cwd = Path.cwd().resolve()
+    slug = _resolve_slug(args.slug, cwd)
+    md_path, meta_path = _paths(slug)
+    if not md_path.exists():
+        raise SystemExit(f"Error: active anchor not found ({md_path}).")
+
+    hf = _handoff_file(cwd)
+    hf.parent.mkdir(parents=True, exist_ok=True)
+    touched, _, _ = _git_delta(meta_path)
+    branch = _git(["branch", "--show-current"], _worktree_root(cwd)) or "detached"
+    head = _git(["rev-parse", "--short", "HEAD"], _worktree_root(cwd)) or "none"
+
+    anchor_text = md_path.read_text(encoding="utf-8")
+    # Strip the embedded lessons block so handoff stays ultra-compact
+    cleaned_lines: list[str] = []
+    skip_lessons = False
+    for line in anchor_text.splitlines():
+        if line.startswith("## Известные грабли"):
+            skip_lessons = True
+            continue
+        if skip_lessons and line.startswith("## "):
+            skip_lessons = False
+        if not skip_lessons:
+            cleaned_lines.append(line)
+
+    next_step = f"\n## Следующий шаг для нового чата\n- {args.next.strip()}\n" if args.next else ""
+    payload = (
+        f"# Handoff ({datetime.now().strftime('%Y-%m-%d %H:%M')}) · ветка `{branch}` (`{head}`)\n"
+        f"- Изменённые файлы в задаче: {', '.join(touched) if touched else '(нет незакоммиченных)'}\n\n"
+        + "\n".join(cleaned_lines).strip()
+        + "\n"
+        + next_step
+    )
+    hf.write_text(payload, encoding="utf-8")
+    print(f"Saved session handoff to {hf} ({len(payload.splitlines())} lines). Open a fresh chat and say 'продолжай по handoff'.")
     return 0
 
 
@@ -335,17 +618,15 @@ def cmd_learn(args: argparse.Namespace) -> int:
     date_tag = datetime.now().strftime("%Y-%m-%d")
     entry = f"- [{date_tag}] {text}"
 
-    existing: list[str] = []
-    if lf.exists():
-        existing = [l.strip() for l in lf.read_text(encoding="utf-8").splitlines() if l.strip().startswith("- ")]
+    existing = _read_lessons(cwd)
     if any(text.lower() in l.lower() for l in existing):
         print(f"Lesson already recorded in {lf}")
         return 0
 
     kept = (existing + [entry])[-MAX_LESSONS:]
-    header = "# Известные грабли и инварианты проекта (лимит 25 строк, читается через anchor.py init)\n\n"
+    header = "# Известные грабли и инварианты проекта (лимит 25 строк, общий для всех git-worktree)\n\n"
     lf.write_text(header + "\n".join(kept) + "\n", encoding="utf-8")
-    print(f"Saved lesson to {lf} ({len(kept)}/{MAX_LESSONS}): {entry}")
+    print(f"Saved shared lesson to {lf} ({len(kept)}/{MAX_LESSONS}): {entry}")
     return 0
 
 
@@ -420,7 +701,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Harness Anchor external memory & impact manager")
+    parser = argparse.ArgumentParser(description="Harness Anchor v3: working memory, AST outline, test impact & handoff")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_init = sub.add_parser("init")
@@ -431,19 +712,30 @@ def main() -> int:
     p_init.add_argument("--verify", action="append")
     p_init.set_defaults(func=cmd_init)
 
-    for name, fn in (("add-req", cmd_add_req), ("add-fact", cmd_add_fact), ("add-verify", cmd_add_verify)):
+    for name, fn in (("add-req", cmd_add_req), ("add-fact", cmd_add_fact), ("dead-end", cmd_dead_end), ("add-verify", cmd_add_verify)):
         p = sub.add_parser(name)
         p.add_argument("args", nargs="+")
         p.set_defaults(func=fn)
 
     p_done = sub.add_parser("done")
     p_done.add_argument("args", nargs="+")
+    p_done.add_argument("--proof", default="")
     p_done.set_defaults(func=cmd_done)
 
     p_imp = sub.add_parser("impact")
     p_imp.add_argument("files", nargs="+")
     p_imp.add_argument("--slug", default=None)
     p_imp.set_defaults(func=cmd_impact)
+
+    p_out = sub.add_parser("outline")
+    p_out.add_argument("files", nargs="+")
+    p_out.add_argument("--all", action="store_true")
+    p_out.set_defaults(func=cmd_outline)
+
+    p_ho = sub.add_parser("handoff")
+    p_ho.add_argument("slug", nargs="?", default=None)
+    p_ho.add_argument("--next", default="")
+    p_ho.set_defaults(func=cmd_handoff)
 
     p_learn = sub.add_parser("learn")
     p_learn.add_argument("text", nargs="+")
