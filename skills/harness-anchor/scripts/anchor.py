@@ -1042,6 +1042,27 @@ def _run_installed_smoke(anchor_bin: Path, plugin_scripts_dir: Path) -> None:
             if "HARNESS-ANCHOR" not in res.stdout:
                 raise RuntimeError("PreCompact hook smoke test did not emit HARNESS-ANCHOR")
 
+        ups_hook = plugin_scripts_dir / "hook_user_prompt_submit.py"
+        if ups_hook.is_file():
+            res_ups = subprocess.run(
+                [sys.executable, str(ups_hook)],
+                input=json.dumps({"cwd": str(smoke_dir)}),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if "UserPromptSubmit" not in res_ups.stdout or "Update smoke" not in res_ups.stdout:
+                raise RuntimeError(f"UserPromptSubmit smoke test did not emit active anchor: {res_ups.stdout}")
+            res_ups_other = subprocess.run(
+                [sys.executable, str(ups_hook)],
+                input=json.dumps({"cwd": str(smoke_dir), "session_id": "other-chat-session"}),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if "Update smoke" in res_ups_other.stdout:
+                raise RuntimeError(f"UserPromptSubmit leaked anchor into another session: {res_ups_other.stdout}")
+
         stop_hook = plugin_scripts_dir / "hook_stop.py"
         if stop_hook.is_file():
             res_block = subprocess.run(
@@ -1185,6 +1206,42 @@ def cmd_update(args: argparse.Namespace) -> int:
         for py_hook in scripts_dir.glob("*.py"):
             py_hook.chmod(0o755)
 
+        # 2b) Sync Codex plugin cache so Codex never keeps executing stale hooks after update
+        synced_caches: list[Path] = []
+        plugin_src_dir = guard_dst / "plugin"
+        cache_root = codex_dir / "plugins" / "cache" / "local-harness-guard" / "harness-guard"
+        plugin_version = "1.0.0"
+        manifest_path = plugin_src_dir / ".codex-plugin" / "plugin.json"
+        if manifest_path.is_file():
+            try:
+                plugin_version = str(json.loads(manifest_path.read_text(encoding="utf-8")).get("version") or "1.0.0").strip()
+            except Exception:
+                pass
+        cache_targets: list[Path] = []
+        if cache_root.is_dir():
+            for existing_ver in sorted(cache_root.iterdir()):
+                if existing_ver.is_dir() and not existing_ver.is_symlink():
+                    cache_targets.append(existing_ver)
+        new_ver_dir = cache_root / plugin_version
+        if new_ver_dir not in cache_targets:
+            cache_targets.append(new_ver_dir)
+        for target_dir in cache_targets:
+            target_dir.parent.mkdir(parents=True, exist_ok=True)
+            if target_dir.exists():
+                shutil.rmtree(target_dir)
+            shutil.copytree(plugin_src_dir, target_dir)
+            for py_hook in (target_dir / "scripts").glob("*.py"):
+                py_hook.chmod(0o755)
+            synced_caches.append(target_dir)
+
+        hooks_changed = False
+        prev_hooks_cfg = backup_dir / "marketplace.prev" / "plugin" / "hooks" / "hooks.codex.json"
+        cur_hooks_cfg = plugin_src_dir / "hooks" / "hooks.codex.json"
+        if cur_hooks_cfg.is_file():
+            hooks_changed = (not prev_hooks_cfg.is_file()) or (
+                prev_hooks_cfg.read_bytes() != cur_hooks_cfg.read_bytes()
+            )
+
         # 3) Remove legacy duplicate ~/.codex/hooks.json entries for codex-harness-guard (prevents double-firing with plugin)
         cleaned_dup_hooks = ""
         legacy_hooks_file = codex_dir / "hooks.json"
@@ -1230,18 +1287,23 @@ def cmd_update(args: argparse.Namespace) -> int:
         agents_md.parent.mkdir(parents=True, exist_ok=True)
         agents_md.write_text(_replace_marker_block(existing_agents, snippet_txt), encoding="utf-8")
 
-        # 5) Smoke test installed artifacts
-        _run_installed_smoke(skill_dst / "scripts" / "anchor.py", scripts_dir)
+        # 5) Smoke test installed artifacts (test the synced plugin cache when present, not only marketplace)
+        smoke_scripts_dir = (new_ver_dir / "scripts") if (new_ver_dir / "scripts").is_dir() else scripts_dir
+        _run_installed_smoke(skill_dst / "scripts" / "anchor.py", smoke_scripts_dir)
 
-        print(f"Updated harness-anchor + harness-guard to {rev}!")
+        print(f"Updated harness-anchor + harness-guard ({plugin_version}) to {rev}!")
         print(f"  Backup : {backup_dir}")
         print(f"  Skill  : {skill_dst}")
         if updated_local_mirror:
             print(f"  Mirror : {updated_local_mirror}")
         print(f"  Hooks  : {guard_dst}")
+        for sc in synced_caches:
+            print(f"  Cache  : {sc}")
         if cleaned_dup_hooks:
             print(f"  Dedup  : {cleaned_dup_hooks}")
         print(f"  AGENTS : {agents_md}")
+        if hooks_changed:
+            print("  ВАЖНО  : Обновлён hooks.codex.json — при следующем ходе подтвердите Trust в Codex.")
         print("Перезапустите приложение Codex (и при запросе доверия к обновлённым хукам нажмите «Разрешить / Trust»).")
         return 0
     finally:
