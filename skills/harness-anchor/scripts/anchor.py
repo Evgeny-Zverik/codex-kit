@@ -322,11 +322,112 @@ def cmd_add_fact(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_meta(meta_path: Path) -> dict:
+    if meta_path.exists():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return loaded
+        except Exception:
+            pass
+    return {}
+
+
+def _outline_file(path: Path, show_all: bool = False) -> str:
+    limit = 9999 if show_all else 24
+    rows = _outline_python(path, limit) if path.suffix == ".py" else _outline_ts(path, limit)
+    return "\n".join(rows)
+
+
+def _diff_fingerprint(root: Path) -> str:
+    """Computes a deterministic fingerprint of working-tree tracked + untracked changes."""
+    h = hashlib.sha1()
+    status = _git(["status", "--porcelain"], root)
+    h.update(status.encode("utf-8", errors="replace"))
+    h.update(b"\n--DIFF--\n")
+    diff_out = _git(["diff", "HEAD"], root)
+    h.update(diff_out.encode("utf-8", errors="replace"))
+    for rel, code in sorted(_parse_porcelain(status).items()):
+        if code == "??":
+            fp = root / rel
+            if fp.is_file():
+                try:
+                    st = fp.stat()
+                    h.update(f"\n??:{rel}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8", errors="replace"))
+                except OSError:
+                    pass
+    return h.hexdigest()[:12]
+
+
+def _instinct_path(root: Path) -> Path:
+    digest = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:10]
+    return TMP_DIR / f"harness-anchor-instincts-{digest}.json"
+
+
+def _record_dead_end_instinct(root: Path, text: str) -> int:
+    norm = re.sub(r"\W+", " ", text.lower()).strip()
+    key = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:10]
+    p = _instinct_path(root)
+    data: dict[str, dict] = {}
+    if p.exists():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    entry = data.get(key) or {"text": text[:160], "hits": 0}
+    entry["hits"] = int(entry.get("hits", 0)) + 1
+    entry["last"] = int(time.time())
+    data[key] = entry
+    try:
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    return int(entry["hits"])
+
+
 def cmd_dead_end(args: argparse.Namespace) -> int:
     slug, text = _pop_slug_and_text(args.args)
-    md_path, _ = _paths(slug)
+    md_path, meta_path = _paths(slug)
     print("Recorded dead-end:", _append_to_section(md_path, "## Тупики", None, text, full_header="## Тупики / не повторять"))
+    hits = _record_dead_end_instinct(_anchor_repo_root(meta_path), text)
+    if hits >= 2:
+        print(f"[instinct x{hits}] Этот тупик уже встречался — закрепи правило в проекте: anchor.py learn \"{text[:120]}\"")
     return 0
+
+
+def cmd_run_verify(args: argparse.Namespace) -> int:
+    """Runs a verification command and records exit code + diff fingerprint as non-spoofable proof."""
+    slug = _resolve_slug(args.slug)
+    md_path, meta_path = _paths(slug)
+    if not md_path.exists() or not meta_path.exists():
+        raise SystemExit(f"Error: active anchor not found ({md_path}). Run `anchor.py init --goal ...` first.")
+    cmd_str = " ".join(args.command).strip()
+    if not cmd_str:
+        raise SystemExit("Error: empty command.")
+    root = _anchor_repo_root(meta_path)
+    diff_sha = _diff_fingerprint(root)
+    proc = subprocess.run(cmd_str, shell=True, cwd=str(root), capture_output=True, text=True, check=False)
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip().splitlines()
+    tail = "\n".join(combined[-6:]) if combined else "(no output)"
+    summary = (combined[-1].strip()[:140] if combined else "ok")
+    meta = _load_meta(meta_path)
+    meta["last_verify"] = {
+        "cmd": cmd_str,
+        "exit_code": proc.returncode,
+        "diff_sha": diff_sha,
+        "at": datetime.now().isoformat(timespec="seconds"),
+        "summary": summary,
+    }
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    if proc.returncode == 0:
+        print(f"RUN-VERIFY PASSED (exit 0, diff {diff_sha}): {cmd_str}")
+        print(tail)
+        return 0
+    print(f"RUN-VERIFY FAILED (exit {proc.returncode}, diff {diff_sha}): {cmd_str}", file=sys.stderr)
+    print("\n".join(combined[-20:]) if combined else "(no output)", file=sys.stderr)
+    return proc.returncode
 
 
 def cmd_add_verify(args: argparse.Namespace) -> int:
@@ -910,6 +1011,40 @@ def cmd_review_brief(args: argparse.Namespace) -> int:
         else ""
     )
 
+    if args.for_tests:
+        lines = cleaned_anchor.splitlines()
+        req_lines = [l for l in lines if re.match(r"^\s*-\s*(Цель:|\[[ xX]\]\s*[RE]\d+:)", l) or l.strip().startswith("## ")]
+        outlines: list[str] = []
+        for rel in touched:
+            fp = root / rel
+            if fp.is_file() and fp.suffix in {".py", ".ts", ".tsx", ".js", ".jsx"}:
+                try:
+                    out_txt = _outline_file(fp, show_all=False)
+                    if out_txt:
+                        outlines.append(f"### {rel}\n```text\n{out_txt}\n```")
+                except Exception:
+                    pass
+        brief = (
+            "# Бриф для независимого автора тестов (Shift-style, без подглядывания в реализацию)\n\n"
+            "Ты — независимый инженер по тестам. Ты НЕ видел дифф реализации и НЕ должен на него опираться.\n"
+            "Напиши независимые тесты по требованиям `R*`, крайним случаям `E*` и публичным сигнатурам ниже.\n\n"
+            f"## Рабочий каталог\n`{root}`\n"
+            f"- Затронутые файлы ({len(touched)}): {', '.join(touched) if touched else '(нет)'}\n\n"
+            "## Цель, требования R* и риски E*\n"
+            f"{chr(10).join(req_lines) if req_lines else cleaned_anchor}\n\n"
+            "## Публичные сигнатуры (AST-карта, без тела функций)\n"
+            f"{chr(10).join(outlines) if outlines else '(не удалось извлечь сигнатуры)'}\n\n"
+            "## Формат ответа\n"
+            "- Список конкретных тест-кейсов (позитивные, граничные, роли/сбои/повторы) и готовый файл теста.\n"
+        )
+        if args.out:
+            out_path = Path(args.out).expanduser().resolve()
+            out_path.write_text(brief, encoding="utf-8")
+            print(f"Saved independent test brief to {out_path} ({len(brief.splitlines())} lines).")
+        else:
+            print(brief)
+        return 0
+
     brief = (
         "# Бриф для независимого холодного ревьюера (Read-Only Subagent Evaluator)\n\n"
         "Ты — независимый ревьюер кода (read-only). Ты НЕ писал этот код и не видел переписку автора.\n"
@@ -980,6 +1115,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
         diff_errors, diff_advisories = _run_diff_checks(md_path, meta_path)
         for adv in diff_advisories:
             print(f"ADVISORY: {adv}")
+
+    # Deterministic proof freshness check (Completely-style: done is earned, not asserted)
+    if meta_path.exists():
+        try:
+            meta = _load_meta(meta_path)
+            lv = meta.get("last_verify")
+            if isinstance(lv, dict):
+                cur_sha = _diff_fingerprint(_anchor_repo_root(meta_path))
+                if lv.get("exit_code") != 0:
+                    diff_errors.append(f"Последний run-verify упал (exit {lv.get('exit_code')}): {lv.get('cmd')}")
+                elif lv.get("diff_sha") != cur_sha and not getattr(args, "allow_stale_verify", False):
+                    diff_errors.append(
+                        f"Протухшее подтверждение: код изменился после run-verify ({lv.get('diff_sha')} -> {cur_sha}). "
+                        f"Перезапусти: anchor.py run-verify \"{lv.get('cmd')}\""
+                    )
+                else:
+                    print(f"Verified run-verify: {lv.get('cmd')} (exit 0, diff {lv.get('diff_sha')})")
+        except Exception:
+            pass
 
     if unchecked or diff_errors:
         if unchecked:
@@ -1127,6 +1281,114 @@ def _run_installed_smoke(anchor_bin: Path, plugin_scripts_dir: Path) -> None:
         )
     finally:
         shutil.rmtree(smoke_dir, ignore_errors=True)
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """AgentShield-style health check of the installed harness-anchor + harness-guard setup."""
+    home = Path(os.environ.get("HOME", str(Path.home()))).resolve()
+    codex_dir = home / ".codex"
+    skill_dir = codex_dir / "skills" / "harness-anchor"
+    mkt_plugin = home / ".local" / "share" / "codex-harness-guard" / "marketplace" / "plugin"
+    cache_root = codex_dir / "plugins" / "cache" / "local-harness-guard" / "harness-guard"
+    cfg_path = codex_dir / "config.toml"
+
+    issues: list[str] = []
+    warnings: list[str] = []
+    ok: list[str] = []
+
+    # 1) Global skill files
+    if (skill_dir / "SKILL.md").is_file() and (skill_dir / "scripts" / "anchor.py").is_file():
+        ok.append(f"skill: {skill_dir}")
+    else:
+        issues.append(f"Missing global skill files in {skill_dir}")
+
+    # 2) Marketplace vs ALL cached plugin versions (SHA-256 parity)
+    def _sha256(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    if not mkt_plugin.is_dir():
+        issues.append(f"Missing marketplace plugin at {mkt_plugin}")
+    else:
+        check_rels = [
+            Path(".codex-plugin/plugin.json"),
+            Path("hooks/hooks.codex.json"),
+            *[Path("scripts") / p.name for p in sorted((mkt_plugin / "scripts").glob("*.py"))],
+        ]
+        try:
+            mkt_ver = json.loads((mkt_plugin / ".codex-plugin/plugin.json").read_text(encoding="utf-8")).get("version")
+        except Exception as exc:
+            mkt_ver = None
+            issues.append(f"Invalid marketplace plugin.json: {exc}")
+        ok.append(f"marketplace plugin: v{mkt_ver} ({len(check_rels)} files)")
+
+        if not cache_root.is_dir():
+            issues.append(f"Missing plugin cache dir: {cache_root}")
+        else:
+            ver_dirs = sorted(d for d in cache_root.iterdir() if d.is_dir() and not d.is_symlink())
+            if not ver_dirs:
+                issues.append(f"No cached versions inside {cache_root}")
+            for vd in ver_dirs:
+                mismatches = []
+                for rel in check_rels:
+                    src = mkt_plugin / rel
+                    dst = vd / rel
+                    if not dst.is_file() or _sha256(src) != _sha256(dst):
+                        mismatches.append(str(rel))
+                if mismatches:
+                    issues.append(f"Cache drift in {vd.name}: {', '.join(mismatches)} (run `anchor.py update`)")
+                else:
+                    ok.append(f"cache {vd.name}: in sync (SHA-256 match)")
+
+    # 3) config.toml validity + dead hooks.json state entries
+    if cfg_path.is_file():
+        try:
+            import tomllib
+            raw_cfg = cfg_path.read_text(encoding="utf-8")
+            tomllib.loads(raw_cfg)
+            ok.append("config.toml: valid TOML")
+            legacy_hooks = codex_dir / "hooks.json"
+            if not legacy_hooks.exists() and '.codex/hooks.json:' in raw_cfg:
+                warnings.append("config.toml has stale [hooks.state.\".../.codex/hooks.json:...\"] entries (file absent)")
+        except Exception as exc:
+            issues.append(f"config.toml invalid TOML: {exc}")
+    else:
+        warnings.append(f"config.toml not found at {cfg_path}")
+
+    # 4) Stale /tmp anchors > 24h
+    stale = [
+        p for p in TMP_DIR.glob("harness-anchor-*.md")
+        if (time.time() - p.stat().st_mtime) > 24 * 3600
+    ]
+    if stale:
+        warnings.append(f"{len(stale)} stale anchor(s) in /tmp older than 24h")
+    else:
+        ok.append("/tmp anchors: no stale files > 24h")
+
+    # 5) Smoke-test cached hooks
+    if mkt_plugin.is_dir():
+        smoke_dir = mkt_plugin / "scripts"
+        if cache_root.is_dir():
+            ver_dirs = sorted(d for d in cache_root.iterdir() if d.is_dir())
+            if ver_dirs and (ver_dirs[-1] / "scripts").is_dir():
+                smoke_dir = ver_dirs[-1] / "scripts"
+        try:
+            _run_installed_smoke(skill_dir / "scripts" / "anchor.py", smoke_dir)
+            ok.append(f"hooks smoke test ({smoke_dir}): PASSED")
+        except Exception as exc:
+            issues.append(f"Hooks smoke test failed ({smoke_dir}): {exc}")
+
+    for line in ok:
+        print(f"  [OK]   {line}")
+    for line in warnings:
+        print(f"  [WARN] {line}")
+    for line in issues:
+        print(f"  [FAIL] {line}", file=sys.stderr)
+
+    if issues:
+        print(f"\nDOCTOR FAILED: {len(issues)} issue(s), {len(warnings)} warning(s).", file=sys.stderr)
+        return 1
+    print(f"\nDOCTOR HEALTHY: {len(ok)} checks passed, {len(warnings)} warning(s).")
+    return 0
 
 
 def cmd_update(args: argparse.Namespace) -> int:
@@ -1368,7 +1630,16 @@ def main() -> int:
     p_rb.add_argument("slug", nargs="?", default=None)
     p_rb.add_argument("--max-diff-lines", type=int, default=260)
     p_rb.add_argument("--out", default="")
+    p_rb.add_argument("--for-tests", action="store_true", help="Emit goal, R*/E* and AST outlines only (no patch body)")
     p_rb.set_defaults(func=cmd_review_brief)
+
+    p_rv = sub.add_parser("run-verify")
+    p_rv.add_argument("--slug", default=None)
+    p_rv.add_argument("command", nargs="+")
+    p_rv.set_defaults(func=cmd_run_verify)
+
+    p_dr = sub.add_parser("doctor")
+    p_dr.set_defaults(func=cmd_doctor)
 
     p_up = sub.add_parser("update")
     p_up.add_argument("--repo", default=DEFAULT_KIT_REPO)
@@ -1385,6 +1656,7 @@ def main() -> int:
     p_ve = sub.add_parser("verify")
     p_ve.add_argument("slug", nargs="?", default=None)
     p_ve.add_argument("--skip-diff-check", action="store_true")
+    p_ve.add_argument("--allow-stale-verify", action="store_true")
     p_ve.set_defaults(func=cmd_verify)
 
     p_cl = sub.add_parser("clean")
